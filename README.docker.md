@@ -68,9 +68,10 @@ If `AUTH_USERNAME`/`AUTH_PASSWORD` are set (see
 Both custom baresip image builds always include `mediasoup_bridge.so`, but it
 is absent from the static module configuration. The feature defaults to
 `TALKTOME_BRIDGE_ENABLED=false`; on a false startup the app does zero bridge
-configuration or network work and does not restore mapped accounts' previous
-audio devices. When enabled, the app loads the module at runtime and applies
-per-account mappings.
+configuration or network work and does not restore exposed accounts' previous
+audio devices. When enabled, the app loads the module at runtime, announces
+each exposed SIP account as a two-channel bridge device and follows the
+routing set in talktome Admin.
 
 The compose files derive the browser-safe
 `NUXT_PUBLIC_TALKTOME_BRIDGE_ENABLED` setting from the global flag and also
@@ -85,15 +86,16 @@ docker compose up -d --force-recreate app baresip
 For the source-build file, add `-f compose.build-from-source.yaml`. Recreating
 baresip removes any dynamically loaded module; with the false startup gate,
 the restarted deployment is hard-off. If previous audio devices must be
-restored, disable or remove each mapping while the bridge is still enabled
+restored, stop exposing each account while the bridge is still enabled
 before turning the global flag off.
 
 Both compose files publish the bridge receive range
 `40000-40199:40000-40199/udp`. This baresip-side range is independent of the
 talktome server's global mediasoup `RTC_PORT_RANGE`.
 
-Account mappings are stored in `/config/talktome-bridge.json` on the existing
-config volume and are gitignored. Keep Bridge API tokens in protected runtime
+Exposed accounts and their GPIO rules are stored in
+`/config/talktome-bridge.json` on the existing config volume and are
+gitignored. Keep Bridge API tokens in protected runtime
 environment/secret storage, never in the JSON or repository.
 
 See [talktome mediasoup bridge setup and operations](docs/mediasoup-bridge.md)
@@ -281,7 +283,6 @@ docker compose -f compose.build-from-source.yaml up -d
 | `TALKTOME_BRIDGE_CONFIG_PATH` | `/config/talktome-bridge.json` | Persistent per-account mapping file |
 | `TALKTOME_BRIDGE_NAME` | `baresipui` | Name announced for this bridge |
 | `TALKTOME_BRIDGE_AUTH_MODE` | `bearer` | API authentication header mode: `bearer` or `api-key` |
-| `TALKTOME_BRIDGE_AUTO_PROVISION` | `true` | Allow the matching bridge token to assign/update user endpoints on its own bridge |
 | `TALKTOME_BRIDGE_COMMAND_TIMEOUT_MS` | `5000` | Baresip bridge-command timeout in milliseconds (`100`–`120000`) |
 | `TALKTOME_DEFAULT_AUDIO_SOURCE` | empty | Safe source restored when no previous non-bridge device was recorded |
 | `TALKTOME_DEFAULT_AUDIO_PLAYER` | empty | Safe player restored when no previous non-bridge device was recorded |

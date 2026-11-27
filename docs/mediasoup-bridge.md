@@ -1,30 +1,46 @@
 # talktome mediasoup bridge
 
-The optional `mediasoup_bridge` module connects a SIP call handled by baresip
-to a talktome conference through talktome's Bridge Plain-RTP API. The app is
-the control plane; baresip and the C module are the audio/RTP data plane.
+The optional `mediasoup_bridge` module connects SIP calls handled by baresip
+to talktome through talktome's Bridge Plain-RTP API. The app is the control
+plane; baresip and the C module are the audio/RTP data plane.
+
+**talktome Admin is the place to configure routing.** baresipui exposes each
+chosen SIP account to talktome as a two-channel input device (SIP caller →
+talktome) and a two-channel output device (talktome → SIP caller). In talktome
+Admin → Users / Feeds → Bridge, an administrator picks this bridge, the SIP
+device and **Ch 1, Ch 2 or Ch 1/2** for each user or feed, plus the talk mode,
+talk targets, levels and test tone — exactly as for the official Bridge
+client. Two users on Ch 1 and Ch 2 of one account split a stereo SIP call
+(for example a codec with two programme channels) into two independent
+talktome users and conferences, in both directions. baresipui never writes
+endpoint configuration back to talktome; it only announces its devices, reads
+the config and reports port status.
+
+What stays in baresipui is what talktome cannot know: which SIP accounts are
+exposed, the **GPIO mapping** of external triggers (GPI → talk on a port) and
+tally (GPO ← port state), and the local mix of concurrent SIP callers.
 
 The feature is off by default. Both supported baresip Dockerfiles build the
 patched baresip core and `mediasoup_bridge.so` together, but the static baresip
 configuration never loads the module. When `TALKTOME_BRIDGE_ENABLED=true`, the
 app plugin loads it at runtime with baresip's `insmod` command. On a false
-startup the app does zero bridge configuration or network work, leaves mapped
-audio-device settings unchanged, and does not load the module. A module that
-was dynamically loaded before the flag changed remains in the old baresip
-process until that process exits; follow
+startup the app does zero bridge configuration or network work, leaves exposed
+accounts' audio-device settings unchanged, and does not load the module. A
+module that was dynamically loaded before the flag changed remains in the old
+baresip process until that process exits; follow
 [Disabling and hard-off](#disabling-and-hard-off). Runtime `rmmod` is rejected
 for this module; normal process shutdown removes it.
 
 ## Prerequisites
 
 - A reachable talktome deployment with the Bridge Plain-RTP API enabled.
-- Permission to create the dedicated talktome users and configure their
-  allowed trigger targets. A token matching this bridge can assign those users
-  as endpoints on its own bridge.
-- A dedicated talktome user or feed endpoint for each SIP account that will be
-  bridged. User endpoints are bidirectional conference mappings; feed endpoints
-  are SIP-to-feed send-only mappings.
-- Opus enabled on the SIP/baresip side.
+- talktome Admin access to assign users/feeds to this bridge, and an API key
+  or bridge token for the app.
+- A talktome user (bidirectional) or feed (send-only) per SIP channel that
+  should appear in talktome: one per account for mono, two for the two
+  channels of a stereo codec.
+- Opus enabled on the SIP/baresip side; `opus_stereo yes` and a stereo remote
+  device to use Ch 1 and Ch 2 separately (a mono call reaches both channels).
 - Bidirectional UDP reachability between the talktome server and the Docker
   host.
 - A firewall/NAT plan for both port ranges described below.
@@ -93,7 +109,6 @@ receives no API credentials.
 | `TALKTOME_BRIDGE_CONFIG_PATH` | `/config/talktome-bridge.json` | No | Persistent per-account mapping file. Keep it on the mounted config volume. |
 | `TALKTOME_BRIDGE_NAME` | `baresipui` | No | Human-readable bridge name sent during announcement. |
 | `TALKTOME_BRIDGE_AUTH_MODE` | `bearer` | No | Authentication header mode: `bearer` or `api-key`. |
-| `TALKTOME_BRIDGE_AUTO_PROVISION` | `true` | No | Assign or update matching user/feed endpoints on this bridge. Set `false` to require an existing exact endpoint configuration. |
 | `TALKTOME_BRIDGE_COMMAND_TIMEOUT_MS` | `5000` | No | ctrl_tcp module-command timeout in milliseconds; valid range is `100`–`120000`. |
 | `TALKTOME_DEFAULT_AUDIO_SOURCE` | empty | No | Source restored if an account has no recorded previous non-bridge source. |
 | `TALKTOME_DEFAULT_AUDIO_PLAYER` | empty | No | Player restored if an account has no recorded previous non-bridge player. |
@@ -132,13 +147,23 @@ across container recreations. The id is not a secret; the bridge token is.
 
 ### Compatibility and server version warning
 
-This bridge targets **talktome v1.5.22** (`TALKTOME_TESTED_VERSION`). The
-Bridge Plain-RTP call path (`announce`, sessions, producers/consumers,
-talk-state, and `retainOnly` active-producer delivery) is unchanged since
-v1.1.1. Newer releases add what this bridge now handles: remote panel
-commands and port audio levels (v1.5.12+), and talk groups with the
-`always-on` trigger (v1.5.22). Against an older server those parts stay
-unused.
+This bridge is verified against **talktome v1.6.8** (`TALKTOME_TESTED_VERSION`)
+and uses the Bridge API the way the official Bridge client does:
+
+- `POST /api/v1/bridge/announce` with the device inventory, again whenever the
+  exposed accounts change and whenever talktome answers 404/410;
+- `GET /api/v1/bridge/:id/config` every 2 s (talktome pushes no config
+  changes) — port devices, channels, trigger, targets, `audioLevels`,
+  `testToneHz`;
+- `POST /api/v1/bridge/:id/status` every 3 s with each port's state, error
+  and input/output meters for Admin; talktome marks a bridge stale after 15 s
+  without it;
+- one control session per port (`POST /bridge/sessions {portId}`) with
+  producer, consumers, talk-state, heartbeat and SSE/poll events;
+- `POST /api/v1/bridge/:id/disconnect` on shutdown.
+
+It never calls `PUT /api/v1/bridge/:id/ports/...`. Event types the bridge does
+not know are ignored instead of breaking the event stream.
 
 The release-note “version check” in talktome v1.1.3 is their packaging CI
 (synchronizing Bridge client metadata and verifying macOS/Windows installer
@@ -206,32 +231,50 @@ For a short local ctrl_tcp diagnostic, use a temporary Compose override with
 
 ## Provision talktome
 
-1. Configure the talktome mediasoup worker's `RTC_PORT_RANGE` and
-   `announcedIp`. Open that UDP range on the talktome server.
-2. Leave `TALKTOME_BRIDGE_ID` unset unless you need to pin a specific id.
-   On first start the app generates a UUID and stores it in
-   `talktome-bridge.identity.json` on the config volume (same pattern as the
-   official bridge-client persisting `bridge.id`). Announce/register with the
-   Bridge API using that id. talktome **v1.1.1+** marks a bridge stale after
-   ~45 seconds without a fresh `POST /api/v1/bridge/announce`; this agent
-   re-announces every 10 seconds (same cadence as the official bridge-client).
-   Session SSE/heartbeat keep *sessions* alive, not the registry row in
-   Admin → Status → Bridge Instances.
-3. Store the resulting matching bridge token securely for the app service.
-4. Create one dedicated talktome user per bridged SIP account.
-5. Assign each talktome user as a `user` endpoint or each feed as a `feed`
-   endpoint of the bridge. With
-   `TALKTOME_BRIDGE_AUTO_PROVISION=true`, the matching bridge token can assign
-   or update user/feed endpoints on this bridge; it does not need global
-   administrative permission. With auto-provision disabled, create the exact
-   endpoint and, for user endpoints, trigger configuration before enabling the
-   account.
-6. For user endpoints, permit the intended conference in that endpoint's
-   trigger targets.
-7. Add the per-account mapping in the baresip UI.
+1. Configure the talktome mediasoup worker's RTC/plain RTP port range and
+   announced media address. Open that UDP range on the talktome server.
+2. Leave `TALKTOME_BRIDGE_ID` unset unless you need to pin a specific id. On
+   first start the app generates a UUID and stores it in
+   `talktome-bridge.identity.json` on the config volume.
+3. Store a talktome API key (or a bridge token) securely for the app service.
+4. In baresipui → Settings → TalkToMe Bridge, tick **Expose to TalkToMe** for
+   each SIP account that should reach talktome, and give it a device name.
+   The account's audio devices become `mediasoup,<key>`; the bridge announces
+   `<name> (SIP → Talktome)` and `<name> (Talktome → SIP)`.
+5. In talktome Admin → Users (or Feeds) → Bridge, for each talktome user or
+   feed that a SIP channel should represent:
+   - select this bridge;
+   - input device `<name> (SIP → Talktome)` and **Ch 1**, **Ch 2** or
+     **Ch 1/2 (stereo)**;
+   - for users, output device `<name> (Talktome → SIP)` and the channel(s)
+     the SIP caller should hear it on (normally the same as the input);
+   - the talk trigger (`Audio level`, `Always on`, `External API /
+     Companion`), its talk targets and threshold, levels and test tone.
+6. Optionally map GPIOs in baresipui (see below).
 
-The bridge ID and endpoint user IDs are identifiers, not passwords. The bridge
-token is a secret.
+Example — one stereo codec feeding two conferences:
+
+| talktome user | Input | Output | Trigger | Targets |
+|---|---|---|---|---|
+| `SIP-Ch1` | Studio (SIP → Talktome) Ch 1 | Studio (Talktome → SIP) Ch 1 | Always on | Regie |
+| `SIP-Ch2` | Studio (SIP → Talktome) Ch 2 | Studio (Talktome → SIP) Ch 2 | Audio level | Technik |
+
+The codec's left channel then talks into *Regie* and hears *Regie* on the
+left; its right channel talks into *Technik* and hears *Technik* on the right.
+A port never plays another port of the same SIP account, so a codec whose two
+channels share a conference does not hear itself.
+
+### Migrating from baresipui configs before version 2
+
+Older releases chose the talktome user, target and PTT mode in baresipui and
+wrote them into talktome. On the first start the app converts
+`/config/talktome-bridge.json` to version 2: the account stays exposed with
+its key, mix and bitrate; an external PTT GPI becomes a GPIO input rule for
+the same talktome user, the tally GPOs become GPIO output rules. The talktome
+endpoints are not touched: in talktome Admin, change their input/output from
+the old single device **Baresip SIP to TalkToMe / TalkToMe to Baresip SIP** to
+the new SIP account device and channel. Until then baresipui logs a warning
+and lists those ports under the account overview.
 
 ## Two independent UDP ranges
 
@@ -327,29 +370,55 @@ server announcement.
 
 ## Per-account configuration and UI
 
-The global environment gate controls whether any bridge code runs. The UI
-then provides an independent per-account opt-in. A mapped account needs:
+Per exposed SIP account baresipui keeps only:
 
-- enabled/disabled state;
-- a stable context key, normally the talktome user ID;
-- the talktome endpoint: either a user endpoint or a feed endpoint;
-- for user endpoints, a talk target: one conference or user, or a talk group
-  of several that PTT reaches at once (`target`, plus `targets` for a group,
-  whose first entry is `target`);
-- for user endpoints, PTT mode and its settings;
-- optional tally GPO assignments;
-- `mixLocalCallers`, normally `true`;
-- Opus bitrate, normally 64000 bit/s.
+- `enabled` — exposed to talktome; its audio devices are `mediasoup,<key>`;
+- `key` — module context key and device id stem (`baresip:<key>:in|out`);
+- `label` — device name shown in talktome Admin;
+- `mixLocalCallers` and `bitrateBps` (per channel; a stereo lane uses twice);
+- `gpio.inputs` and `gpio.outputs` — external trigger and tally rules;
+- the previous audio devices, restored when the account is no longer exposed.
 
-Feed mappings are send-only. The app creates the talktome bridge session with
-`feedId`, binds the SIP transmit path to that feed, and streams while the SIP
-call is up. Feeds have no conference target, trigger/PTT state, consumers, or
-caller return audio.
+The UI lists every SIP account with its exposure switch. For an exposed
+account it shows the talktome ports using its devices (channels, trigger,
+targets, test tone, live/receiving state and problems) read-only, and edits
+the GPIO rules and the local mix. Exposing an account or changing its key
+needs the account to be idle (HTTP 409 otherwise); GPIO rules, name and mix
+apply immediately.
 
-When an account is enabled, its audio devices become
-`mediasoup,<key>`. The app preserves the previous `audio_source` and
-`audio_player` values so disabling or removing the mapping can restore the
-normal device. Do not manually assign a normal account to a mediasoup device.
+The file has this shape:
+
+```json
+{
+  "version": 2,
+  "accounts": {
+    "sip:studio@example.invalid": {
+      "enabled": true,
+      "key": "studio",
+      "label": "Studio codec",
+      "mixLocalCallers": true,
+      "bitrateBps": 64000,
+      "gpio": {
+        "inputs": [
+          { "gpi": 1, "port": "user-41", "action": "ptt-tap-lock", "talkTo": { "kind": "port" } },
+          { "gpi": 2, "port": "user-42", "action": "ptt",
+            "talkTo": { "kind": "targets", "targets": [{ "type": "conference", "id": 7 }] } }
+        ],
+        "outputs": [
+          { "gpo": 1, "port": "user-41", "signal": "live" },
+          { "gpo": 2, "port": "user-41", "signal": "active" }
+        ]
+      },
+      "previousAudioSource": "alsa,default",
+      "previousAudioPlayer": "alsa,default"
+    }
+  }
+}
+```
+
+Prefer the UI/API over editing this file while the app is running. Writes are
+validated, serialized, atomically replaced, and stored with restrictive file
+permissions.
 
 ### Headless hosts without ALSA
 
@@ -376,117 +445,83 @@ module requires the exact `<key>|<hex-token>` form and rejects account-key-only,
 malformed, or oversized identities, so valid long or hostile Call-IDs cannot
 alter device parsing.
 
-The app persists mappings at:
+## Talk modes, GPIO, tally and multiple callers
 
-```text
-/config/talktome-bridge.json
-```
+Every talktome user port has its own producer, which starts paused. The
+port's talk state is the union of its talk sources; each source names whom
+it talks to:
 
-In the supplied compose deployment, `/config` is the existing
-`./baresip/config` bind mount. The file and its atomic-write temporary files
-are gitignored. It contains mappings and device settings only; API tokens must
-remain in runtime secret storage.
+- **Always on** (talktome trigger): talks to the port's talk group whenever
+  its session is up.
+- **Audio level** (talktome trigger): talks to the talk group while the
+  port's channel level (after the Admin input gain) is at or above the Admin
+  threshold; it releases 300 ms after the level drops.
+- **External API / Companion**: talktome's `api-talk-command` and the remote
+  panel press, release and lock towards the target they name, or Reply. A
+  Companion release that talktome marks `tapToLock` (the user's *Tap to lock*
+  setting) latches instead of releasing.
+- **GPIO input rules** (baresipui): a GPI of the SIP device, sent as DTMF,
+  keys one port:
+  - `ptt` — talk while held;
+  - `ptt-tap-lock` — talk while held; a tap shorter than 400 ms latches,
+    the next press releases;
+  - `latch` — every press toggles;
+  - talk to the port's talk group (`port`), Reply (`reply`) or explicit
+    users/conferences (`targets`).
+  GPIO presses work in every mode. A held GPI ends with the call that held it.
 
-The generated file has this shape:
+talktome keeps no talk group for ports in External mode (Admin hides it), so
+GPIO rules for such ports should name their targets. talktome also joins a
+bridge user to its conferences only for Audio level and Always on; for an
+External port, add the user to its conferences in the talktome Matrix to hear
+them.
 
-```json
-{
-  "accounts": {
-    "sip:studio@example.invalid": {
-      "enabled": true,
-      "key": "1042",
-      "endpointKind": "user",
-      "talktomeUserId": 1042,
-      "target": {
-        "type": "conference",
-        "id": 7
-      },
-      "ptt": {
-        "mode": "audio-level",
-        "thresholdDb": -45,
-        "holdMs": 300,
-        "gpi": 1
-      },
-      "tally": {
-        "activeGpo": 1,
-        "liveGpo": 2
-      },
-      "mixLocalCallers": true,
-      "bitrateBps": 64000,
-      "previousAudioSource": "alsa,default",
-      "previousAudioPlayer": "alsa,default"
-    }
-  }
-}
-```
-
-Prefer the UI/API over editing this file while the app is running. Writes are
-validated, serialized, atomically replaced, and stored with restrictive file
-permissions.
-
-## PTT, tally, and multiple callers
-
-The talktome producer starts paused. PTT controls both the server producer and
-the module's local transmit mute:
-
-- `audio-level`: caller speech drives VAD. `thresholdDb` is the activation
-  threshold and `holdMs` prevents rapid release between words.
-- `always-on` (talktome v1.5.22+): the producer goes live as soon as the
-  session is up and stays live; a release or lock change cannot close it.
-- `external`: `ptt.gpi` selects the inbound GPI index (1 through 6) whose
-  existing SIP DTMF/GPI path drives press/release. Companion or API `press`,
-  `release`, and `lock-toggle` commands use the same state machine.
-
-`lock-toggle` latches transmission until released. If a producer remains
+Lock state is reported as `lockActive` in talk-state. If a producer remains
 paused, SIP audio can be healthy while the conference hears nothing.
 
-Talk always reaches the whole talk group. A Companion, API or panel command
-may name any group member; a Reply talks to the group plus the last caller
-from `incoming-talk-state` (`replyTargetType`/`replyTargetId`), unless talktome
-marks it `canReply: false`. Guests are not Reply destinations for a bridge.
+**GPIO output rules** (tally) send a GPO as DTMF into every call of the
+account: `live` while the port talks (or a feed streams), `active` while
+someone talks to it or its streams carry audio. A new or changed rule gets the
+current state at once. GPO and GPI indices are 1 through 6; confirm that the
+SIP device uses the same DTMF GPIO mapping and that telephone-event works.
 
-In `audio-level` and `always-on` mode talktome joins the bridge user to its
-conference targets, which also opens the conference's return audio. In
-`external` mode it does not: assign the bridge user to those conferences in
-the talktome Matrix, or the bridge neither hears nor reaches them. The UI
-warns about this.
+With `mixLocalCallers=true`, concurrent SIP callers on one account form a
+party line: they are mixed into the account's stereo frame (each port takes
+its channel(s) from it) and hear the talktome return plus the other local
+callers, minus themselves. With `false`, local callers still reach talktome
+but hear only the talktome return.
 
-baresipui's mapping is authoritative for the endpoint trigger: provisioning
-sends the whole group (`triggerTargets`) and the mode, and compares the group
-regardless of order. A change made only in talktome Admin is overwritten the
-next time the account is provisioned, so change talk groups in baresipui.
-Device-only updates pass the server's group through unchanged.
+## Module lanes
 
-Tally always uses the existing GPO-to-DTMF path:
-
-- `activeGpo` indicates conference/remote activity.
-- `liveGpo` indicates that this account's producer is live.
-
-GPO values are per-account indices from 1 through 6. Confirm that the SIP
-device uses the same DTMF GPIO mapping and that telephone-event negotiation
-is working.
-
-With `mixLocalCallers=true`, concurrent SIP callers on one mapped account form
-a party line. They are mixed into one talktome producer and hear the remote
-conference plus other local callers, minus themselves. PTT and tally operate
-on the account aggregate, not on individual callers.
-
-With `mixLocalCallers=false`, every local caller still contributes to that
-same aggregate talktome producer, but local caller audio is excluded from the
-receive party-line mix. Each caller hears the remote conference mix without
-hearing the account's other local callers.
-
-After opening a context, the app applies the idempotent command:
+Per SIP account the module has one context (`key`); per talktome port one
+**lane** inside it, named by the port id (`user-41`, `feed-3`). A lane takes
+channel 1, channel 2 or both from the account's interleaved stereo frame and
+encodes them with its own Opus encoder (mono or stereo) into its own
+plain-RTP producer. Received streams are bound to a lane at reservation and
+mixed onto its output channels; a mono output gets a downmix on that channel
+and silence on the other. All lanes share the account's mixer clock.
 
 ```text
-ms_ctx_config <key> party-line|isolated <bitrateBps>
+ms_ctx_open <key>
+ms_ctx_config <key> party-line|isolated <defaultBitrate>
+ms_lane_open <key> <lane> <inL> <inR> <outL> <outR> [bitrate]   # 0 0 = none
+ms_lane_close <key> <lane>
+ms_bridge_tx <key> <lane> <ip> <port> <pt> <ssrc>
+ms_bridge_tx_mute <key> <lane> on|off
+ms_lane_gain <key> <lane> <permille 0..100000>
+ms_lane_tone <key> <lane> 0|400|1000
+ms_src_reserve <key> <lane> <sourceId>          # sourceId = <lane>/<producerId>
+ms_bridge_addsrc <key> <sourceId> <ip> <port> <pt> [ssrc]
+ms_src_gain <key> <sourceId> <permille>
+ms_bridge_delsrc <key> <sourceId>
+ms_bridge_stat <key>
 ```
 
-The bitrate must be an integer from 6000 through 510000. Context defaults
-remain `party-line` and 64000 bit/s. Configuration is applied before creating
-the talktome session or binding TX. Changing the mix mode, bitrate, or PTT
-mapping revalidates/provisions the endpoint trigger and safely restarts an
-active bridge session and context while preserving the SIP call set.
+Telemetry events carry the lane: `MS_TX_ACTIVE {key,lane,active,muted,dbfs}`,
+`MS_RX_LEVEL {key,lane,producerId,…}`, `MS_RX_ACTIVE {key,lane,active}`.
+A context holds at most 8 lanes. The module logs
+`mediasoup_bridge: lanes supported` when it loads; an older module image
+fails `ms_lane_open` and the port reports the error.
 
 ## Remote panel and receive levels
 
@@ -499,17 +534,17 @@ each change; an unanswered command fails in the panel after 5 s.
 - **Conference members:** per-member level and listen on/off inside the
   conference. The panel lists members only when the talktome server includes
   them for bridge targets.
-- **Talk:** press, lock and stop drive the same PTT state as Companion's
-  `api-talk-command`, for the configured target or Reply.
-- Audio devices and the production are configured in baresipui and talktome
-  Admin, so the bridge rejects those panel changes.
+- **Talk:** press, lock and stop drive the same talk sources as Companion's
+  `api-talk-command`, for the named target or Reply.
+- Audio devices and the production are configured in talktome Admin, so the
+  bridge rejects those panel changes.
 
 Each received stream plays at the target volume times the speaker's member
 level times the port's output gain, silent when any of them is muted; without
 a saved state talktome's default of 0.9 applies. The app sets it with:
 
 ```text
-ms_src_gain <key> <producerId> <permille 0..100000>
+ms_src_gain <key> <lane>/<producerId> <permille 0..100000>
 ```
 
 The gain is set before a new consumer is resumed, so a muted member is never
@@ -522,12 +557,13 @@ keep playing at full level. Companion's `api-target-audio-command`
 ### Port gain and mute
 
 talktome Admin stores a gain (-40 to +40 dB) and mute per bridge port
-(`audioLevels.input` and, for user ports, `audioLevels.output`). The bridge
-applies them itself: the input level scales the SIP callers' mix before Opus
-encoding (`ms_ctx_gain <key> <permille 0..100000>`), the output level is
-folded into each received stream's `ms_src_gain`. Both saturate instead of
-wrapping. Changes arrive with the next announce keep-alive (10 s), as with
-the official bridge-client. `ms_bridge_stat` reports `tx.gainPermille`.
+(`audioLevels.input` and, for user ports, `audioLevels.output`) and a test
+tone. The bridge applies them per lane: the input level scales the port's
+channel(s) before Opus encoding (`ms_lane_gain`), the test tone (400 or
+1000 Hz, about -18 dBFS) replaces the input (`ms_lane_tone`), the output level
+is folded into each received stream's `ms_src_gain`. Gains saturate instead of
+wrapping. Changes arrive with the next config poll (2 s). Input noise
+suppression of the official client is not applied.
 
 ### Bridge version
 
@@ -604,21 +640,23 @@ Before carrying production traffic:
    the app dynamically loads the module.
 4. Confirm no `mediasoup_bridge.so` module line exists in the baresip config.
 5. Confirm both UDP ranges are allowed on their respective hosts.
-6. Confirm the mapped user or feed is a bridge endpoint. For user mappings,
-   confirm the conference is an allowed trigger target.
-7. Establish a SIP call and verify caller-to-conference audio after PTT, or
-   caller-to-feed audio immediately for feed mappings.
-8. For user mappings, verify conference-to-caller audio and increasing RX
-   packet counters.
-9. For user mappings, verify PTT release, lock behavior, and both configured
-   tally outputs.
-10. Test an unmapped SIP account and an unreachable talktome server to confirm
-    SIP failure isolation.
+6. Confirm the account is exposed and talktome Admin shows its ports on this
+   bridge without *Device missing*, in state *Waiting for SIP call*.
+7. Establish a SIP call and verify caller-to-conference audio per port (the
+   port's input meter in talktome Admin follows its channel), or
+   caller-to-feed audio immediately for feeds.
+8. For user ports, verify conference-to-caller audio on the configured
+   output channel and increasing RX packet counters.
+9. Verify each talk mode in use, GPIO rules (hold, tap to lock, latch) and
+   the tally outputs.
+10. Test an unexposed SIP account and an unreachable talktome server to
+    confirm SIP failure isolation.
 11. Run a multi-caller party-line test if an account permits concurrent calls.
 
 The module command `ms_bridge_stat <key>` reports `mixMode`,
-`mixLocalCallers`, `bitrateBps`, transmit counters, receive sources, levels,
-jitter-buffer information, and receive-port usage. `ports.inUse` and
+`mixLocalCallers`, the lanes with their channels, transmit counters and
+levels, receive sources with their lane, levels, jitter-buffer information,
+and receive-port usage. `ports.inUse` and
 `ports.capacity` cover remote receive sockets only; `ports.txConsumesPool` is
 `false`. Use the app's existing correlated ctrl_tcp command path or bridge
 diagnostics rather than opening ctrl_tcp to an untrusted network.
@@ -654,22 +692,16 @@ diagnostics rather than opening ctrl_tcp to an untrusted network.
   credential. Rotate it without writing it to logs.
 - Confirm `TALKTOME_BASE_URL` is the service base, uses HTTP(S), and contains
   no credentials, query, or fragment.
-- Confirm bridge IDs and user/feed IDs match the provisioned talktome resources.
-- A bearer token must match the configured bridge. That token can assign or
-  update user/feed endpoints on its own bridge, but cannot administer another
-  bridge; an API key must have equivalent explicit permission.
-- For user mappings, confirm the selected conference appears in the endpoint's
-  allowed trigger targets.
-- Admin Status shows **Bridge Instances → Stale** when the registry has not
-  received `/announce` within ~45s (talktome v1.1.1). This agent re-announces
-  every 10s while connected; if it still goes stale, check app logs for
-  announce HTTP failures and that only one process owns the bridge ID.
-- **Device missing** means the bridge inventory does not contain the input /
-  output device IDs assigned to a user endpoint, or the input device assigned
-  to a feed endpoint. This agent announces virtual `baresip-sip-tx` /
-  `baresip-sip-rx` devices and, when auto-provision is on, assigns those to
-  mapped endpoints. Restart/reconnect after upgrading so the next announce +
-  provision cycle can clear the warning.
+- Admin Status shows **Bridge Instances → Stale** when talktome has not
+  received `/status` (or announce) within 15 s. This agent reports every 3 s;
+  check app logs for HTTP failures and that only one process owns the bridge
+  ID.
+- **Device missing** means a user/feed uses a device id this bridge does not
+  announce: the account is not exposed (or its key changed), or the endpoint
+  still uses the old single `baresip-sip-tx`/`baresip-sip-rx` device. Select
+  the SIP account device in talktome Admin.
+- A port listed with *Input and output must use the same SIP account* mixes
+  devices of two accounts; one port serves one SIP account.
 
 ### Conference hears no caller audio
 
@@ -729,12 +761,14 @@ the account is not on a mediasoup device yet — enable the mapping in the UI so
 
 ### PTT or tally does not change
 
-- For audio-level PTT, inspect TX dBFS and adjust the threshold/hold time.
-- For external PTT and tally, verify SIP telephone-event/DTMF and the selected
-  1-6 GPIO indices.
+- For Audio level, compare the port's input meter in talktome Admin with its
+  threshold; the meter follows the port's channel, not the whole call.
+- For GPIO rules and tally, verify SIP telephone-event/DTMF and the 1-6
+  indices, and that the rule names the port id talktome uses (`user-<id>`).
+- An External port without targets cannot talk from a `port` GPIO rule; the
+  port shows *No talk target*.
 - Check event transport status. SSE may fall back to polling; neither path
   should remain disconnected.
-- Confirm the talktome endpoint trigger mode matches the account's PTT mode.
 
 ### Emergency disable
 
