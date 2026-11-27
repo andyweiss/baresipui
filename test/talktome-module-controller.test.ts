@@ -5,153 +5,86 @@ import {
 } from '~/server/services/talktome/module-controller';
 
 describe('CtrlTcpTalktomeModuleController', () => {
-  it('emits the exact mediasoup_bridge command protocol and decodes reserve/stat payloads', async () => {
+  it('emits the exact lane command protocol and decodes reserve/stat payloads', async () => {
     const execute = vi.fn(async (command: string) => {
-      if (command === 'ms_src_reserve') {
-        return { data: 'ok: {"local_recv_port":51000}' };
-      }
+      if (command === 'ms_src_reserve') return { data: 'ok: {"local_recv_port":51000}' };
       if (command === 'ms_bridge_stat') {
-        return {
-          response: JSON.stringify({
-            tx: { packets: 12 },
-            sources: 1,
-          }),
-        };
+        return { response: JSON.stringify({ lanes: [{ lane: 'user-41' }], sources: [] }) };
       }
       return { response: true };
     });
-    const controller = new CtrlTcpTalktomeModuleController({
-      execute,
-    } as ModuleCommandExecutor);
+    const controller = new CtrlTcpTalktomeModuleController({ execute } as ModuleCommandExecutor);
 
     await controller.openContext('studio');
-    await controller.configureContext('studio', {
-      mixLocalCallers: true,
-      bitrateBps: 64_000,
+    await controller.configureContext('studio', { mixLocalCallers: true, bitrateBps: 64_000 });
+    await controller.openLane('studio', 'user-41', { input: [1, 1], output: [1, 1], bitrateBps: 64_000 });
+    await controller.openLane('studio', 'user-42', { input: [1, 2], output: null, bitrateBps: 64_000 });
+    await controller.bindTransmit('studio', 'user-41', {
+      ip: '192.0.2.10', port: 40_000, payloadType: 111, ssrc: 987_654,
     });
-    await controller.bindTransmit('studio', {
-      ip: '192.0.2.10',
-      port: 40_000,
-      payloadType: 111,
-      ssrc: 987_654,
-    });
-    await controller.setTransmitMuted('studio', true);
-    await expect(controller.reserveSource('studio', 'producer-1')).resolves.toEqual({
+    await controller.setTransmitMuted('studio', 'user-41', true);
+    await controller.setTransmitGain('studio', 'user-41', 2);
+    await controller.setTestTone('studio', 'user-41', 1000);
+    await expect(controller.reserveSource('studio', 'user-41', 'user-41/producer-1')).resolves.toEqual({
       localRecvPort: 51_000,
     });
     await controller.addSource('studio', {
-      producerId: 'producer-1',
-      ip: '127.0.0.1',
-      port: 50_004,
-      payloadType: 111,
-      ssrc: 123_456,
+      producerId: 'user-41/producer-1', ip: '127.0.0.1', port: 50_004, payloadType: 111, ssrc: 123_456,
     });
-    await controller.removeSource('studio', 'producer-1');
-    await expect(controller.getStats('studio')).resolves.toEqual({
-      tx: { packets: 12 },
-      sources: 1,
-    });
+    await controller.setSourceGain('studio', 'user-41/producer-1', 0.5);
+    await controller.removeSource('studio', 'user-41/producer-1');
+    await expect(controller.getStats('studio')).resolves.toEqual({ lanes: [{ lane: 'user-41' }], sources: [] });
+    await controller.closeLane('studio', 'user-41');
     await controller.closeContext('studio');
 
     expect(execute.mock.calls).toEqual([
       ['ms_ctx_open', 'studio'],
       ['ms_ctx_config', 'studio party-line 64000'],
-      ['ms_bridge_tx', 'studio 192.0.2.10 40000 111 987654'],
-      ['ms_bridge_tx_mute', 'studio on'],
-      ['ms_src_reserve', 'studio producer-1'],
-      ['ms_bridge_addsrc', 'studio producer-1 127.0.0.1 50004 111 123456'],
-      ['ms_bridge_delsrc', 'studio producer-1'],
+      ['ms_lane_open', 'studio user-41 1 1 1 1 64000'],
+      // A stereo lane gets twice the per-channel bitrate; no output is 0 0.
+      ['ms_lane_open', 'studio user-42 1 2 0 0 128000'],
+      ['ms_bridge_tx', 'studio user-41 192.0.2.10 40000 111 987654'],
+      ['ms_bridge_tx_mute', 'studio user-41 on'],
+      ['ms_lane_gain', 'studio user-41 2000'],
+      ['ms_lane_tone', 'studio user-41 1000'],
+      ['ms_src_reserve', 'studio user-41 user-41/producer-1'],
+      ['ms_bridge_addsrc', 'studio user-41/producer-1 127.0.0.1 50004 111 123456'],
+      ['ms_src_gain', 'studio user-41/producer-1 500'],
+      ['ms_bridge_delsrc', 'studio user-41/producer-1'],
       ['ms_bridge_stat', 'studio'],
+      ['ms_lane_close', 'studio user-41'],
       ['ms_ctx_close', 'studio'],
     ]);
   });
 
-  it('supports isolated mode/optional SSRC and rejects unsafe or failed responses', async () => {
+  it('supports isolated mode/optional SSRC and rejects unsafe values or failed responses', async () => {
     const execute = vi
       .fn()
       .mockResolvedValueOnce({ response: true })
       .mockResolvedValueOnce({ response: true })
       .mockResolvedValueOnce({ data: { port: 52_000 } })
-      .mockResolvedValueOnce({ error: 'module unavailable' });
-    const controller = new CtrlTcpTalktomeModuleController({
-      execute,
-    } as ModuleCommandExecutor);
+      .mockResolvedValueOnce({ error: 'lane-not-found' });
+    const controller = new CtrlTcpTalktomeModuleController({ execute } as ModuleCommandExecutor);
 
-    await controller.configureContext('isolated', {
-      mixLocalCallers: false,
-      bitrateBps: 96_000,
-    });
+    await controller.configureContext('isolated', { mixLocalCallers: false, bitrateBps: 96_000 });
     await controller.addSource('isolated', {
-      producerId: 'producer-2',
-      ip: '127.0.0.1',
-      port: 50_006,
-      payloadType: 109,
+      producerId: 'feed-3/producer-2', ip: '127.0.0.1', port: 50_006, payloadType: 109,
     });
-    await expect(
-      controller.reserveSource('isolated', 'producer-2'),
-    ).resolves.toEqual({ localRecvPort: 52_000 });
-    await expect(controller.getStats('isolated')).rejects.toThrow(
-      'module unavailable',
-    );
+    await expect(controller.reserveSource('isolated', 'user-1', 'user-1/producer-2')).resolves.toEqual({
+      localRecvPort: 52_000,
+    });
+    await expect(controller.setTransmitMuted('isolated', 'user-9', false)).rejects.toThrow('lane-not-found');
 
     expect(execute.mock.calls.slice(0, 2)).toEqual([
       ['ms_ctx_config', 'isolated isolated 96000'],
-      ['ms_bridge_addsrc', 'isolated producer-2 127.0.0.1 50006 109'],
+      ['ms_bridge_addsrc', 'isolated feed-3/producer-2 127.0.0.1 50006 109'],
     ]);
-    await expect(controller.openContext('bad key')).rejects.toThrow(
-      'command separators',
-    );
-    await expect(
-      controller.reserveSource('isolated', 'bad producer'),
-    ).rejects.toThrow('command separators');
-  });
-
-  it('keeps context keys and producer IDs correlated across independent module commands', async () => {
-    const execute = vi.fn(async (command: string, params?: string) => {
-      if (command === 'ms_src_reserve') {
-        return {
-          data:
-            params === 'alpha producer-a'
-              ? '{"localRecvPort":51001}'
-              : '{"localRecvPort":51002}',
-        };
-      }
-      return { response: true };
-    });
-    const controller = new CtrlTcpTalktomeModuleController({
-      execute,
-    } as ModuleCommandExecutor);
-
-    await expect(
-      controller.reserveSource('alpha', 'producer-a'),
-    ).resolves.toEqual({ localRecvPort: 51_001 });
-    await expect(
-      controller.reserveSource('beta', 'producer-b'),
-    ).resolves.toEqual({ localRecvPort: 51_002 });
-    await controller.addSource('alpha', {
-      producerId: 'producer-a',
-      ip: '127.0.0.1',
-      port: 50_001,
-      payloadType: 111,
-      ssrc: 1001,
-    });
-    await controller.addSource('beta', {
-      producerId: 'producer-b',
-      ip: '127.0.0.2',
-      port: 50_002,
-      payloadType: 112,
-      ssrc: 1002,
-    });
-    await controller.removeSource('alpha', 'producer-a');
-    await controller.removeSource('beta', 'producer-b');
-
-    expect(execute.mock.calls).toEqual([
-      ['ms_src_reserve', 'alpha producer-a'],
-      ['ms_src_reserve', 'beta producer-b'],
-      ['ms_bridge_addsrc', 'alpha producer-a 127.0.0.1 50001 111 1001'],
-      ['ms_bridge_addsrc', 'beta producer-b 127.0.0.2 50002 112 1002'],
-      ['ms_bridge_delsrc', 'alpha producer-a'],
-      ['ms_bridge_delsrc', 'beta producer-b'],
-    ]);
+    await expect(controller.openContext('bad key')).rejects.toThrow('command separators');
+    await expect(controller.reserveSource('isolated', 'user-1', 'bad producer')).rejects.toThrow('command separators');
+    await expect(controller.openLane('isolated', 'user-1', { input: [2, 1], output: null, bitrateBps: 64_000 }))
+      .rejects.toThrow('Lane channels');
+    await expect(controller.openLane('isolated', 'user 1', { input: [1, 1], output: null, bitrateBps: 64_000 }))
+      .rejects.toThrow('command separators');
+    await expect(controller.setTestTone('isolated', 'user-1', 440)).rejects.toThrow('Test tone');
   });
 });

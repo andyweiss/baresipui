@@ -11,7 +11,6 @@ const environmentNames = [
   'TALKTOME_BRIDGE_CONFIG_PATH',
   'TALKTOME_BRIDGE_NAME',
   'TALKTOME_BRIDGE_AUTH_MODE',
-  'TALKTOME_BRIDGE_AUTO_PROVISION',
   'TALKTOME_BRIDGE_COMMAND_TIMEOUT_MS',
   'TALKTOME_DEFAULT_AUDIO_SOURCE',
   'TALKTOME_DEFAULT_AUDIO_PLAYER',
@@ -77,7 +76,7 @@ describe('talktome runtime environment boundary', () => {
       'utf8',
     );
     const start = publicTypes.indexOf(
-      'export interface TalktomeBridgeServerUserPort',
+      'export interface TalktomeBridgeServerPort',
     );
     const end = publicTypes.indexOf('export interface Contact', start);
     expect(start).toBeGreaterThanOrEqual(0);

@@ -118,7 +118,6 @@ export default defineNitroPlugin(async (nitroApp) => {
       configPath: environment.configPath,
       bridgeName: environment.bridgeName,
       authMode: environment.authMode,
-      autoProvisionEndpoints: environment.autoProvisionEndpoints,
       commandTimeoutMs: environment.commandTimeoutMs,
       testedVersion: environment.testedVersion,
       serverVersionOverride: environment.serverVersionOverride || undefined,

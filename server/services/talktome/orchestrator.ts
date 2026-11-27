@@ -1,24 +1,20 @@
-import {
-  isFeedMapping,
-  normalizeAccountUri,
-  type TalktomeAccountMapping,
-} from '../talktome-bridge-config';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import {
+  normalizeAccountUri,
+  type TalktomeAccountMapping,
+  type TalktomeGpioInputRule,
+} from '../talktome-bridge-config';
 import type {
   TalktomeBridgePhase,
+  TalktomeBridgePortStatus,
   TalktomeBridgeStatus,
   TalktomePttMode,
   TalktomeTarget,
 } from '~/types';
-import { sameTalktomeTarget, talktomeTalkGroup } from '~/types';
+import { sameTalktomeTarget } from '~/types';
 import { BridgeEventSubscriber } from './event-stream';
-import {
-  usesVirtualBridgeInputDevice,
-  usesVirtualBridgeDevices,
-  virtualBridgeInputDeviceSelection,
-  virtualBridgeDeviceSelection,
-} from './virtual-inventory';
+import { channelSelection, parseDeviceId } from './virtual-inventory';
 import type {
   AccountMappingProvider,
   BridgeActiveProducer,
@@ -31,14 +27,13 @@ import type {
   BridgeIncomingTalkStatePayload,
   BridgePanelCommandPayload,
   BridgePanelReport,
-  BridgePortAudioLevels,
-  BridgeRuntimeConfig,
+  BridgePort,
+  BridgePortReport,
   BridgeProducerEventPayload,
+  BridgeRuntimeConfig,
   BridgeTalkCommandPayload,
   BridgeTargetAudioCommandPayload,
   BridgeTriggerConfig,
-  BridgeFeedEndpointUpdate,
-  BridgeUserEndpointUpdate,
   JsonObject,
 } from './types';
 import type { TalktomeModuleController } from './module-controller';
@@ -61,66 +56,71 @@ export type { TalktomeBridgePhase, TalktomeBridgeStatus } from '~/types';
 
 export interface TalktomeTallyUpdate {
   accountUri: string;
+  /** Calls of the account as the bridge saw them in baresip events. */
+  callIds: string[];
+  portId: string;
   gpo: number;
   active: boolean;
-  kind: 'conference-active' | 'producer-live';
-}
-
-export interface TalktomeTargetAudioResult {
-  ok: boolean;
-  reason?: string;
+  signal: 'live' | 'active';
 }
 
 export interface TalktomeBridgeOrchestratorCallbacks {
   onStatus?: (status: TalktomeBridgeStatus) => void | Promise<void>;
   onTally?: (update: TalktomeTallyUpdate) => void | Promise<void>;
-  onAnnouncement?: (
-    announcement: BridgeAnnounceResponse,
-  ) => void | Promise<void>;
-  onTargetAudioCommand?: (
-    accountUri: string,
-    command: BridgeTargetAudioCommandPayload,
-  ) => TalktomeTargetAudioResult | Promise<TalktomeTargetAudioResult>;
+  onAnnouncement?: (announcement: BridgeAnnounceResponse) => void | Promise<void>;
+  /** Every new talktome config revision, after it was applied. */
+  onConfig?: (config: BridgeRuntimeConfig) => void;
+  /** Reachability of the talktome control API changed. */
+  onServerReachable?: (reachable: boolean, error?: string) => void;
   onError?: (error: unknown, accountUri?: string) => void;
 }
 
 export interface TalktomeBridgeOrchestratorOptions {
-  enabled: boolean;
   bridgeId: string;
   api: BridgeApi;
   module: TalktomeModuleController;
-  mappings: AccountMappingProvider;
-  announcement?: BridgeAnnounceRequest;
-  autoProvisionEndpoints?: boolean;
-  /**
-   * How often to re-POST /api/v1/bridge/announce. talktome v1.1.1 marks a
-   * bridge stale after ~45s without a fresh announce; the reference bridge
-   * client refreshes every 10s.
-   */
-  announceIntervalMs?: number;
+  accounts: AccountMappingProvider;
+  /** Announce payload; rebuilt on every announce so the inventory follows the accounts. */
+  buildAnnouncement: () => BridgeAnnounceRequest;
+  /** talktome pushes no config changes; the official client polls every 2 s. */
+  configPollIntervalMs?: number;
+  /** POST /status cadence; talktome marks a bridge stale after 15 s without it. */
+  statusIntervalMs?: number;
   heartbeatIntervalMs?: number;
+  /** Release delay of the audio-level trigger, between words. */
+  vadHoldMs?: number;
   eventPollIntervalMs?: number;
   eventReconcileIntervalMs?: number;
   eventIdleTimeoutMs?: number;
   callbacks?: TalktomeBridgeOrchestratorCallbacks;
 }
 
+/** Who wants a port to talk, and to whom. */
+type TalkSelection =
+  | { kind: 'group' }
+  | { kind: 'reply' }
+  | { kind: 'targets'; targets: TalktomeTarget[] };
+
 interface ConsumerBinding {
   producerId: string;
+  sourceId: string;
   consumerId: string;
-  localRecvPort: number;
   source: SourceIdentity;
   /** Gain last applied to the module source; undefined until the first set. */
   gain?: number;
+  levelDb?: number;
 }
 
-interface AccountRuntime {
-  accountUri: string;
-  mapping: TalktomeAccountMapping;
-  calls: Set<string>;
+interface PortRuntime {
+  account: AccountRuntime;
+  portId: string;
+  port: BridgePort;
+  input: [number, number] | null;
+  output: [number, number] | null;
   phase: TalktomeBridgePhase;
   queue: Promise<void>;
-  contextOpen: boolean;
+  generation: number;
+  laneOpen: boolean;
   sessionId?: string;
   producerId?: string;
   consumers: Map<string, ConsumerBinding>;
@@ -128,956 +128,1286 @@ interface AccountRuntime {
   eventTransport: 'sse' | 'poll' | 'disconnected';
   heartbeatTimer?: ReturnType<typeof setInterval>;
   vadTimer?: ReturnType<typeof setTimeout>;
-  setupRetryTimer?: ReturnType<typeof setTimeout>;
-  setupRetryDelayMs: number;
   pttSafetyRetryTimer?: ReturnType<typeof setTimeout>;
   pttSafetyRetryDelayMs: number;
-  sessionDeleteRetryTimer?: ReturnType<typeof setTimeout>;
-  sessionDeleteRetryDelayMs: number;
-  generation: number;
-  vadActive: boolean;
-  externalPressedCalls: Set<string>;
-  apiPressed: boolean;
-  locked: boolean;
+  /** Momentary talk sources: `auto`, `vad`, `api:<key>`, `panel`, `gpio:<n>:<call>`. */
+  talk: Map<string, TalkSelection>;
+  /** Latched talk: `api`, `panel`, `gpio:<n>`. */
+  locks: Map<string, TalkSelection>;
+  /** GPIO tap-to-lock press start, by `gpio:<n>:<call>`. */
+  tapStarts: Map<string, number>;
   pttLive: boolean;
   pttOffPending: boolean;
-  pendingTeardownReason?: string;
-  teardownCompletion?: Promise<void>;
-  resolveTeardownCompletion?: () => void;
   reportedLock: boolean;
-  /** Talk targets last sent in talk-state, as a comparable key. */
   reportedTargets: string;
   incomingTalkActive: boolean;
   moduleReceiveActive: boolean;
   receiveActiveProducers: Set<string>;
   activeTally: boolean;
   liveTally: boolean;
-  lifecycleEvents: Array<{ event: string; detail?: string }>;
-  lastError?: string;
-  updatedAt: number;
-  /** Remote panel storage (member levels, listen exclusions) of this user. */
+  replyTarget?: TalktomeTarget;
   panelSettings: PanelSettings;
   targetAudioStates: Map<string, TargetAudioState>;
-  /** Last caller, from `incoming-talk-state`; Reply talks to it. */
-  replyTarget?: TalktomeTarget;
-  /** The current API or panel press is a Reply. */
-  replyActive: boolean;
-  /** Port input gain last applied to the module context. */
   txGain?: number;
+  toneHz?: number;
+  inputLevelDb?: number;
+  lifecycleEvents: Array<{ event: string; detail?: string }>;
+  lastError?: string;
+  warning?: string;
 }
 
-/** Matches talktome bridge-client syncManagedBridge interval (v1.1.1). */
-const DEFAULT_ANNOUNCE_INTERVAL_MS = 10_000;
+interface AccountRuntime {
+  accountUri: string;
+  key: string;
+  calls: Set<string>;
+  contextOpen: boolean;
+  /** Key of the open module context; a renamed key needs a new context. */
+  contextKey?: string;
+  queue: Promise<void>;
+  ports: Map<string, PortRuntime>;
+  /** Config problems of ports on this account that could not start. */
+  portIssues: Map<string, string>;
+  retryTimer?: ReturnType<typeof setTimeout>;
+  retryDelayMs: number;
+  /** GPIO output rules last applied; a change re-sends the current tally. */
+  tallyRules?: string;
+  lastError?: string;
+  updatedAt: number;
+}
+
+const DEFAULT_CONFIG_POLL_MS = 2_000;
+const DEFAULT_STATUS_INTERVAL_MS = 3_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
-const INITIAL_SETUP_RETRY_MS = 2_000;
-const MAX_SETUP_RETRY_MS = 30_000;
+const DEFAULT_VAD_HOLD_MS = 300;
+const TAP_TO_LOCK_MS = 400;
+const INITIAL_RETRY_MS = 2_000;
+const MAX_RETRY_MS = 30_000;
 const INITIAL_PTT_SAFETY_RETRY_MS = 500;
 const MAX_PTT_SAFETY_RETRY_MS = 10_000;
-const INITIAL_SESSION_DELETE_RETRY_MS = 1_000;
-const MAX_SESSION_DELETE_RETRY_MS = 30_000;
 
 /**
- * Per-account control-plane orchestrator. It has no imports from the baresip
- * connection, parser or state manager; callers feed events through the public
- * methods and implement module commands/status/tally through injected ports.
+ * Port-based control plane. talktome Admin decides which user or feed uses
+ * which channel of which SIP account (the announced devices), its trigger
+ * mode, talk targets, levels and test tone; this class follows that config
+ * and never writes it back. Per SIP account it opens one module context
+ * while calls are up, and per talktome port one lane with its own session,
+ * producer and consumers.
  */
 export class TalktomeBridgeOrchestrator {
-  private readonly runtimes = new Map<string, AccountRuntime>();
-  /** Port gain and mute from the latest talktome config, by `user:<id>` / `feed:<id>`. */
-  private readonly portLevels = new Map<string, BridgePortAudioLevels>();
-  private readonly announceIntervalMs: number;
+  private readonly accounts = new Map<string, AccountRuntime>();
+  private readonly configPollIntervalMs: number;
+  private readonly statusIntervalMs: number;
   private readonly heartbeatIntervalMs: number;
-  private announceTimer?: ReturnType<typeof setInterval>;
+  private readonly vadHoldMs: number;
+  private config?: BridgeRuntimeConfig;
+  private pollTimer?: ReturnType<typeof setInterval>;
+  private statusTimer?: ReturnType<typeof setInterval>;
+  private pollInFlight = false;
+  private statusInFlight = false;
   private announceInFlight?: Promise<void>;
+  private serverReachable = false;
   private initialized = false;
   private disposed = false;
 
   constructor(private readonly options: TalktomeBridgeOrchestratorOptions) {
     if (!options.bridgeId.trim()) throw new Error('Talktome bridgeId is required');
-    this.announceIntervalMs = validateInterval(
-      options.announceIntervalMs,
-      DEFAULT_ANNOUNCE_INTERVAL_MS,
-      1_000,
-      60_000,
-      'announce interval',
-    );
+    this.configPollIntervalMs = validateInterval(
+      options.configPollIntervalMs, DEFAULT_CONFIG_POLL_MS, 250, 60_000, 'config poll interval');
+    this.statusIntervalMs = validateInterval(
+      options.statusIntervalMs, DEFAULT_STATUS_INTERVAL_MS, 250, 10_000, 'status interval');
     this.heartbeatIntervalMs = validateInterval(
-      options.heartbeatIntervalMs,
-      DEFAULT_HEARTBEAT_INTERVAL_MS,
-      1_000,
-      120_000,
-      'heartbeat interval',
-    );
+      options.heartbeatIntervalMs, DEFAULT_HEARTBEAT_INTERVAL_MS, 1_000, 120_000, 'heartbeat interval');
+    this.vadHoldMs = validateInterval(options.vadHoldMs, DEFAULT_VAD_HOLD_MS, 0, 10_000, 'VAD hold');
   }
 
-  /**
-   * Announces the bridge (when a payload was supplied) and independently
-   * validates/provisions every enabled account endpoint.
-   */
-  async initialize(): Promise<BridgeAnnounceResponse | undefined> {
+  /** Announces the bridge, loads the talktome config and starts polling. */
+  async initialize(): Promise<BridgeAnnounceResponse> {
     if (this.disposed) throw new Error('Talktome bridge orchestrator is disposed');
-    if (this.initialized) return undefined;
-    if (!this.options.enabled) {
-      this.initialized = true;
-      return undefined;
+    if (this.initialized) throw new Error('Talktome bridge orchestrator is already initialized');
+    const announcement = await this.announce();
+    this.initialized = true;
+    for (const [uri] of this.options.accounts.getEnabledAccounts()) {
+      this.getOrCreateAccount(normalizeAccountUri(uri));
     }
+    this.pollTimer = setInterval(() => void this.pollConfig(), this.configPollIntervalMs);
+    this.pollTimer.unref?.();
+    this.statusTimer = setInterval(() => void this.reportStatus(), this.statusIntervalMs);
+    this.statusTimer.unref?.();
+    for (const account of this.accounts.values()) this.emitStatus(account);
+    void this.reportStatus();
+    return announcement;
+  }
 
-    let announcement: BridgeAnnounceResponse | undefined;
-    try {
-      if (this.options.announcement) {
-        if (this.options.announcement.bridgeId !== this.options.bridgeId) {
-          throw new Error('Announcement bridgeId does not match orchestrator bridgeId');
-        }
-        announcement = await this.options.api.announce(this.options.announcement);
-        await this.options.callbacks?.onAnnouncement?.(announcement);
-      }
-
-      let runtimeConfig =
-        announcement?.config ??
-        (await this.options.api.getConfig(this.options.bridgeId).catch(() => undefined));
-      const enabledMappings = this.options.mappings.getEnabledAccounts?.() ?? [];
-      if (runtimeConfig && enabledMappings.length) {
-        for (const [rawUri, mapping] of enabledMappings) {
-          const accountUri = normalizeAccountUri(rawUri);
-          try {
-            runtimeConfig = await this.ensureEndpoint(runtimeConfig, mapping);
-            if (!isFeedMapping(mapping)) this.assertTargetAllowed(runtimeConfig, mapping);
-          } catch (error) {
-            const runtime = this.getOrCreateRuntime(accountUri, mapping);
-            runtime.phase = 'failed';
-            runtime.lastError = errorMessage(error);
-            this.reportError(error, accountUri);
-            this.emitStatus(runtime);
-          }
-        }
-      }
-      if (runtimeConfig) {
-        try {
-          runtimeConfig = await this.normalizeEndpointDevices(runtimeConfig);
-        } catch (error) {
-          this.reportError(error);
-        }
-        this.rememberPortLevels(runtimeConfig);
-      }
-      this.initialized = true;
-      // talktome v1.1.1 registry liveness is announce-driven (not session SSE).
-      this.startAnnounceKeepAlive();
-      return announcement;
-    } catch (error) {
-      this.initialized = false;
-      this.clearAnnounceKeepAlive();
-      throw error;
-    }
+  getConfig(): BridgeRuntimeConfig | undefined {
+    return this.config;
   }
 
   async callEstablished(accountUri: string, callId: string): Promise<void> {
-    if (!this.options.enabled || this.disposed) return;
-    this.requireInitialized();
+    if (!this.active()) return;
     const uri = normalizeAccountUri(accountUri);
-    const mapping = this.options.mappings.getAccount(uri);
-    if (!mapping?.enabled) return;
-    requireCallId(callId);
-
-    const runtime = this.getOrCreateRuntime(uri, mapping);
-    await this.enqueue(runtime, async () => {
-      if (
-        (!runtime.sessionId && !runtime.contextOpen) ||
-        !mappingRequiresRestart(runtime.mapping, mapping)
-      ) {
-        runtime.mapping = mapping;
-      }
-      const wasPresent = runtime.calls.has(callId);
-      runtime.calls.add(callId);
-      if (runtime.phase === 'stopping') {
-        this.emitStatus(runtime);
-        return;
-      }
-      if (
-        runtime.phase === 'connected' ||
-        runtime.phase === 'degraded' ||
-        runtime.phase === 'starting' ||
-        (wasPresent && (runtime.sessionId || runtime.contextOpen))
-      ) {
-        this.emitStatus(runtime);
-        return;
-      }
-      await this.startRuntime(runtime);
+    if (!this.options.accounts.getAccount(uri)?.enabled) return;
+    const account = this.getOrCreateAccount(uri);
+    const id = requireCallId(callId);
+    await this.enqueueAccount(account, async () => {
+      if (account.calls.has(id)) return;
+      account.calls.add(id);
+      await this.reconcileAccount(account);
     });
   }
 
   async callEnded(accountUri: string, callId: string): Promise<void> {
-    if (!this.options.enabled) return;
-    const uri = normalizeAccountUri(accountUri);
-    const runtime = this.runtimes.get(uri);
-    if (!runtime) return;
-    await this.enqueue(runtime, async () => {
-      const normalizedCallId = requireCallId(callId);
-      runtime.calls.delete(normalizedCallId);
-      const externalChanged =
-        runtime.externalPressedCalls.delete(normalizedCallId);
-      if (runtime.calls.size === 0) {
-        const completed = await this.teardownRuntime(runtime, 'last-call-ended');
-        if (completed) {
-          const currentMapping = this.options.mappings.getAccount(uri);
-          runtime.phase = currentMapping?.enabled ? 'idle' : 'disabled';
-          runtime.lastError = undefined;
-        }
-      } else if (externalChanged) {
-        await this.applyDesiredPttSafely(runtime);
+    if (!this.initialized) return;
+    const account = this.accounts.get(normalizeAccountUri(accountUri));
+    if (!account) return;
+    const id = requireCallId(callId);
+    await this.enqueueAccount(account, async () => {
+      account.calls.delete(id);
+      // A GPIO held by the departed call no longer keeps any port talking.
+      for (const port of account.ports.values()) {
+        await this.enqueuePort(port, async () => {
+          let changed = false;
+          for (const source of [...port.talk.keys()]) {
+            if (source.startsWith('gpio:') && source.endsWith(`:${id}`)) {
+              port.talk.delete(source);
+              port.tapStarts.delete(source);
+              changed = true;
+            }
+          }
+          if (changed) await this.applyDesiredPttSafely(port);
+        });
       }
-      this.emitStatus(runtime);
+      await this.reconcileAccount(account);
     });
   }
 
   async allCallsEnded(accountUri: string): Promise<void> {
-    if (!this.options.enabled) return;
-    const uri = normalizeAccountUri(accountUri);
-    const runtime = this.runtimes.get(uri);
-    if (!runtime) return;
-    await this.enqueue(runtime, async () => {
-      runtime.calls.clear();
-      runtime.externalPressedCalls.clear();
-      const completed = await this.teardownRuntime(runtime, 'calls-ended');
-      if (completed) {
-        const currentMapping = this.options.mappings.getAccount(uri);
-        runtime.phase = currentMapping?.enabled ? 'idle' : 'disabled';
-        runtime.lastError = undefined;
-      }
-      this.emitStatus(runtime);
+    if (!this.initialized) return;
+    const account = this.accounts.get(normalizeAccountUri(accountUri));
+    if (!account) return;
+    await this.enqueueAccount(account, async () => {
+      account.calls.clear();
+      await this.reconcileAccount(account);
     });
   }
 
   /**
-   * Re-reads one mapping after a config change. Existing calls are preserved;
-   * resources are torn down or restarted according to the new soft toggle.
+   * Re-reads the exposed accounts after a baresipui change: re-announces the
+   * inventory and reconciles every account (added, removed, renamed).
    */
-  async refreshAccount(accountUri: string): Promise<void> {
-    if (!this.options.enabled || this.disposed) return;
-    this.requireInitialized();
-    const uri = normalizeAccountUri(accountUri);
-    const mapping = this.options.mappings.getAccount(uri);
-    const runtime = this.runtimes.get(uri);
-    if (mapping?.enabled) {
-      try {
-        let serverConfig = await this.options.api.getConfig(this.options.bridgeId);
-        serverConfig = await this.ensureEndpoint(serverConfig, mapping);
-        if (!isFeedMapping(mapping)) this.assertTargetAllowed(serverConfig, mapping);
-        this.rememberPortLevels(serverConfig);
-      } catch (error) {
-        if (runtime) {
-          if (runtime.pendingTeardownReason) runtime.phase = 'stopping';
-          else runtime.phase = 'failed';
-          runtime.lastError = errorMessage(error);
-          this.emitStatus(runtime);
-        }
-        this.reportError(error, uri);
-        throw error;
-      }
+  async refreshAccounts(): Promise<void> {
+    if (!this.active()) return;
+    try {
+      await this.announce();
+    } catch (error) {
+      this.reportError(error);
     }
-    if (!runtime) return;
-    await this.enqueue(runtime, async () => {
-      if (!mapping?.enabled) {
-        const completed = await this.teardownRuntime(runtime, 'account-disabled');
-        if (!completed) return;
-        if (mapping) runtime.mapping = mapping;
-        runtime.phase = 'disabled';
-        this.emitStatus(runtime);
-        return;
-      }
-      const requiresRestart = mappingRequiresRestart(runtime.mapping, mapping);
-      if (requiresRestart && (runtime.sessionId || runtime.contextOpen)) {
-        const completed = await this.teardownRuntime(
-          runtime,
-          'account-mapping-changed',
-        );
-        if (!completed) return;
-      }
-      runtime.mapping = mapping;
-      if (runtime.calls.size && !runtime.sessionId) await this.startRuntime(runtime);
-      else this.emitStatus(runtime);
-    });
+    const enabled = new Set(
+      this.options.accounts.getEnabledAccounts().map(([uri]) => normalizeAccountUri(uri)),
+    );
+    for (const uri of enabled) this.getOrCreateAccount(uri);
+    await Promise.all(
+      [...this.accounts.values()].map((account) =>
+        this.enqueueAccount(account, async () => {
+          await this.reconcileAccount(account);
+          if (!enabled.has(account.accountUri) && !account.contextOpen) {
+            this.accounts.delete(account.accountUri);
+          }
+        }),
+      ),
+    );
   }
 
-  async updateVadLevel(
-    accountUri: string,
-    levelDbfs: number,
-    observedAt = Date.now(),
-  ): Promise<void> {
-    if (!Number.isFinite(levelDbfs)) return;
-    const runtime = this.runtimes.get(normalizeAccountUri(accountUri));
-    if (
-      !runtime ||
-      isFeedMapping(runtime.mapping) ||
-      runtime.mapping.ptt.mode !== 'audio-level'
-    ) {
-      return;
-    }
-    await this.enqueue(runtime, async () => {
-      if (!runtime.sessionId || runtime.calls.size === 0) return;
-      if (levelDbfs >= runtime.mapping.ptt.thresholdDb) {
-        if (runtime.vadTimer) clearTimeout(runtime.vadTimer);
-        runtime.vadTimer = undefined;
-        runtime.vadActive = true;
-        await this.applyDesiredPttSafely(runtime);
+  /** Module TX telemetry: level of one lane, drives the audio-level trigger. */
+  async updateTxLevel(key: string, lane: string, levelDbfs: number, observedAt = Date.now()): Promise<void> {
+    const port = this.portByLane(key, lane);
+    if (!port || !Number.isFinite(levelDbfs)) return;
+    port.inputLevelDb = levelDbfs;
+    const trigger = userTrigger(port.port);
+    if (!trigger || trigger.mode !== 'audio-level') return;
+    await this.enqueuePort(port, async () => {
+      const current = userTrigger(port.port);
+      if (!port.sessionId || !current || current.mode !== 'audio-level') return;
+      if (levelDbfs >= current.thresholdDb) {
+        if (port.vadTimer) clearTimeout(port.vadTimer);
+        port.vadTimer = undefined;
+        if (!port.talk.has('vad')) {
+          port.talk.set('vad', { kind: 'group' });
+          await this.applyDesiredPttSafely(port);
+        }
         return;
       }
-      if (!runtime.vadActive || runtime.vadTimer) return;
-      const holdMs = runtime.mapping.ptt.holdMs;
-      if (holdMs === 0) {
-        runtime.vadActive = false;
-        await this.applyDesiredPttSafely(runtime);
+      if (!port.talk.has('vad') || port.vadTimer) return;
+      if (this.vadHoldMs === 0) {
+        port.talk.delete('vad');
+        await this.applyDesiredPttSafely(port);
         return;
       }
-      const dueAt = observedAt + holdMs;
-      const generation = runtime.generation;
-      const sessionId = runtime.sessionId;
-      runtime.vadTimer = setTimeout(() => {
-        if (!this.isCurrentSession(runtime, generation, sessionId)) return;
-        runtime.vadTimer = undefined;
-        void this.enqueue(runtime, async () => {
-          if (
-            !this.isCurrentSession(runtime, generation, sessionId) ||
-            Date.now() < dueAt ||
-            runtime.mapping.ptt.mode !== 'audio-level'
-          ) {
-            return;
-          }
-          runtime.vadActive = false;
-          await this.applyDesiredPttSafely(runtime);
+      const dueAt = observedAt + this.vadHoldMs;
+      const generation = port.generation;
+      port.vadTimer = setTimeout(() => {
+        port.vadTimer = undefined;
+        void this.enqueuePort(port, async () => {
+          if (port.generation !== generation || Date.now() < dueAt) return;
+          if (!port.talk.delete('vad')) return;
+          await this.applyDesiredPttSafely(port);
         });
       }, Math.max(0, dueAt - Date.now()));
-      runtime.vadTimer.unref?.();
+      port.vadTimer.unref?.();
     });
   }
 
-  async setExternalPtt(
-    accountUri: string,
-    callIdOrPressed: string | boolean,
-    pressedForCall?: boolean,
-  ): Promise<void> {
-    const runtime = this.runtimes.get(normalizeAccountUri(accountUri));
-    if (
-      !runtime ||
-      isFeedMapping(runtime.mapping) ||
-      runtime.mapping.ptt.mode !== 'external'
-    ) {
-      return;
-    }
-    const legacy = typeof callIdOrPressed === 'boolean';
-    const callId = legacy
-      ? '__legacy-account-ptt__'
-      : requireCallId(callIdOrPressed);
-    const pressed = legacy ? callIdOrPressed : pressedForCall;
-    if (typeof pressed !== 'boolean') {
-      throw new Error('External PTT state must be a boolean');
-    }
-    await this.enqueue(runtime, async () => {
-      if (pressed) runtime.externalPressedCalls.add(callId);
-      else runtime.externalPressedCalls.delete(callId);
-      await this.applyDesiredPttSafely(runtime);
+  /** Per-stream receive activity of one lane (module MS_RX_LEVEL). */
+  async setReceiveActivity(key: string, lane: string, sourceId: string, active: boolean, levelDb?: number): Promise<void> {
+    const port = this.portByLane(key, lane);
+    if (!port) return;
+    const binding = [...port.consumers.values()].find((entry) => entry.sourceId === sourceId);
+    if (binding && Number.isFinite(levelDb)) binding.levelDb = levelDb;
+    await this.enqueuePort(port, async () => {
+      const producerId = binding?.producerId ?? sourceId;
+      if (active) port.receiveActiveProducers.add(producerId);
+      else port.receiveActiveProducers.delete(producerId);
+      await this.updateActiveTally(port);
     });
+  }
+
+  /** Aggregate receive activity of one lane (module MS_RX_ACTIVE). */
+  async setLaneReceiveActivity(key: string, lane: string, active: boolean): Promise<void> {
+    const port = this.portByLane(key, lane);
+    if (!port) return;
+    await this.enqueuePort(port, async () => {
+      port.moduleReceiveActive = active;
+      await this.updateActiveTally(port);
+    });
+  }
+
+  async reportModuleError(key: string, message: string): Promise<void> {
+    const account = this.accountByKey(key);
+    if (!account || !message) return;
+    account.lastError = `module: ${message}`;
+    this.emitStatus(account);
   }
 
   /**
-   * Optional module telemetry hook for tally when incoming-talk-state is not
-   * sufficient (for example, source-level activity).
+   * An inbound GPIO of a SIP call on this account changed. The account's
+   * GPIO rules decide which talktome port it keys and to whom it talks.
    */
-  async setReceiveActivity(
-    accountUri: string,
-    producerId: string,
-    active: boolean,
-  ): Promise<void> {
-    const runtime = this.runtimes.get(normalizeAccountUri(accountUri));
-    if (!runtime || !producerId) return;
-    await this.enqueue(runtime, async () => {
-      if (active) runtime.receiveActiveProducers.add(producerId);
-      else runtime.receiveActiveProducers.delete(producerId);
-      await this.updateActiveTally(runtime);
-    });
-  }
-
-  async setAggregateReceiveActivity(
-    accountUri: string,
-    active: boolean,
-  ): Promise<void> {
-    const runtime = this.runtimes.get(normalizeAccountUri(accountUri));
-    if (!runtime) return;
-    await this.enqueue(runtime, async () => {
-      runtime.moduleReceiveActive = active;
-      await this.updateActiveTally(runtime);
-    });
-  }
-
-  async reportModuleError(accountUri: string, message: string): Promise<void> {
-    const runtime = this.runtimes.get(normalizeAccountUri(accountUri));
-    if (!runtime || !message) return;
-    await this.enqueue(runtime, async () => {
-      if (runtime.pendingTeardownReason) runtime.phase = 'stopping';
-      else runtime.phase = runtime.sessionId ? 'degraded' : 'failed';
-      runtime.lastError = `module: ${message}`;
-      this.emitStatus(runtime);
-    });
+  async gpioInput(accountUri: string, callId: string, gpi: number, pressed: boolean): Promise<void> {
+    if (!this.active()) return;
+    const uri = normalizeAccountUri(accountUri);
+    const mapping = this.options.accounts.getAccount(uri);
+    const rule = mapping?.enabled ? mapping.gpio.inputs.find((entry) => entry.gpi === gpi) : undefined;
+    const account = this.accounts.get(uri);
+    const port = rule ? account?.ports.get(rule.port) : undefined;
+    if (!rule || !port) return;
+    const id = requireCallId(callId);
+    await this.enqueuePort(port, () => this.applyGpioInput(port, rule, id, pressed));
   }
 
   getStatus(accountUri: string): TalktomeBridgeStatus | undefined {
-    const runtime = this.runtimes.get(normalizeAccountUri(accountUri));
-    return runtime ? this.snapshot(runtime) : undefined;
+    const account = this.accounts.get(normalizeAccountUri(accountUri));
+    return account ? this.snapshot(account) : undefined;
   }
 
   getAllStatuses(): TalktomeBridgeStatus[] {
-    return [...this.runtimes.values()].map((runtime) => this.snapshot(runtime));
+    return [...this.accounts.values()].map((account) => this.snapshot(account));
   }
 
   async stop(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
-    this.clearAnnounceKeepAlive();
-    if (this.announceInFlight) {
-      await this.announceInFlight.catch(() => undefined);
-    }
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.statusTimer) clearInterval(this.statusTimer);
+    this.pollTimer = undefined;
+    this.statusTimer = undefined;
+    await this.announceInFlight?.catch(() => undefined);
     await Promise.all(
-      [...this.runtimes.values()].map(async (runtime) => {
-        await this.enqueue(runtime, async () => {
-          runtime.calls.clear();
-          const completed = await this.teardownRuntime(
-            runtime,
-            'orchestrator-stopped',
-          );
-          if (completed) runtime.phase = 'idle';
-          this.emitStatus(runtime);
-        });
-        await runtime.teardownCompletion;
-      }),
+      [...this.accounts.values()].map((account) =>
+        this.enqueueAccount(account, async () => {
+          if (account.retryTimer) clearTimeout(account.retryTimer);
+          account.retryTimer = undefined;
+          for (const port of [...account.ports.values()]) {
+            await this.enqueuePort(port, () => this.teardownPort(port, 'orchestrator-stopped'));
+            account.ports.delete(port.portId);
+          }
+          await this.closeContext(account);
+          account.calls.clear();
+          this.emitStatus(account);
+        }),
+      ),
     );
+    if (this.initialized && this.options.api.disconnect) {
+      await settle(this.options.api.disconnect(this.options.bridgeId), (error) => this.reportError(error));
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // talktome registry, config and status
+  // ---------------------------------------------------------------------
+
+  private announce(): Promise<BridgeAnnounceResponse> {
+    const run = (async () => {
+      const request = this.options.buildAnnouncement();
+      if (request.bridgeId !== this.options.bridgeId) {
+        throw new Error('Announcement bridgeId does not match orchestrator bridgeId');
+      }
+      const response = await this.options.api.announce(request);
+      this.setServerReachable(true);
+      await this.options.callbacks?.onAnnouncement?.(response);
+      if (response.config) await this.applyConfig(response.config, true);
+      return response;
+    })();
+    this.announceInFlight = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async pollConfig(): Promise<void> {
+    if (!this.active() || this.pollInFlight) return;
+    this.pollInFlight = true;
+    try {
+      const config = await this.options.api.getConfig(this.options.bridgeId);
+      this.setServerReachable(true);
+      await this.applyConfig(config, false);
+    } catch (error) {
+      if (statusOf(error) === 401 || statusOf(error) === 403 || statusOf(error) === 404) {
+        // A restarted server forgets bridge tokens and registrations.
+        await this.announce().catch((announceError) => {
+          this.setServerReachable(false, errorMessage(announceError));
+          this.reportError(announceError);
+        });
+      } else {
+        this.setServerReachable(false, errorMessage(error));
+        this.reportError(error);
+      }
+    } finally {
+      this.pollInFlight = false;
+    }
+  }
+
+  private async applyConfig(config: BridgeRuntimeConfig, force: boolean): Promise<void> {
+    if (!force && this.config && this.config.revision === config.revision) return;
+    this.config = config;
+    if (!this.initialized) return;
+    await Promise.all(
+      [...this.accounts.values()].map((account) =>
+        this.enqueueAccount(account, () => this.reconcileAccount(account)),
+      ),
+    );
+    this.options.callbacks?.onConfig?.(config);
+  }
+
+  private async reportStatus(): Promise<void> {
+    if (!this.active() || this.statusInFlight || !this.config) return;
+    this.statusInFlight = true;
+    try {
+      const ports: Record<string, BridgePortReport> = {};
+      for (const port of this.config.ports) {
+        const placement = this.placePort(port);
+        if (!placement.account) continue;
+        ports[reportKey(port)] = this.portReport(port, placement.account, placement.issue);
+      }
+      await this.options.api.postStatus(this.options.bridgeId, { ports });
+    } catch (error) {
+      if (statusOf(error) === 410 || statusOf(error) === 404 || statusOf(error) === 403) {
+        await this.announce().catch((announceError) => this.reportError(announceError));
+      } else {
+        this.reportError(error);
+      }
+    } finally {
+      this.statusInFlight = false;
+    }
+  }
+
+  private portReport(port: BridgePort, accountUri: string, issue?: string): BridgePortReport {
+    const account = this.accounts.get(accountUri);
+    const runtime = account?.ports.get(port.id);
+    const meter = (db?: number) => ({ rmsDb: clampDb(db), peakDb: clampDb(db) });
+    if (issue) return { state: 'Error', error: issue };
+    if (!account?.calls.size) return { state: 'Waiting for SIP call' };
+    if (!runtime) return { state: 'Starting' };
+    const output = Math.max(
+      -120,
+      ...[...runtime.consumers.values()].map((binding) => binding.levelDb ?? -120),
+    );
+    return {
+      state: phaseLabel(runtime.phase),
+      error: runtime.lastError ?? runtime.warning ?? '',
+      ...(runtime.input ? { input: meter(runtime.inputLevelDb) } : {}),
+      ...(runtime.output ? { output: meter(output) } : {}),
+    };
+  }
+
+  private setServerReachable(reachable: boolean, error?: string): void {
+    if (this.serverReachable === reachable && reachable) return;
+    this.serverReachable = reachable;
+    this.options.callbacks?.onServerReachable?.(reachable, error);
+  }
+
+  // ---------------------------------------------------------------------
+  // Account lifecycle
+  // ---------------------------------------------------------------------
+
+  /**
+   * Brings one account in line with the calls, the account mapping and the
+   * talktome config. Runs on the account queue; port work runs on each
+   * port's queue and is awaited here.
+   */
+  private async reconcileAccount(account: AccountRuntime): Promise<void> {
+    const mapping = this.options.accounts.getAccount(account.accountUri);
+    const wanted = new Map<string, { port: BridgePort; input: [number, number] | null; output: [number, number] | null }>();
+    account.portIssues.clear();
+    if (mapping?.enabled) {
+      account.key = mapping.key;
+      for (const port of this.config?.ports ?? []) {
+        const placement = this.placePort(port);
+        if (placement.account !== account.accountUri) continue;
+        if (placement.issue) {
+          account.portIssues.set(port.id, placement.issue);
+          continue;
+        }
+        wanted.set(port.id, { port, input: placement.input ?? null, output: placement.output ?? null });
+      }
+    }
+    const live = Boolean(mapping?.enabled && account.calls.size > 0 && wanted.size > 0);
+
+    // A renamed key or a stopped account needs every lane gone first.
+    const contextStale = account.contextOpen && account.contextKey !== mapping?.key;
+    for (const port of [...account.ports.values()]) {
+      const next = wanted.get(port.portId);
+      if (!live || contextStale || !next || laneChanged(port, next.port, next.input, next.output)) {
+        await this.enqueuePort(port, () => this.teardownPort(port, 'port-config-changed'));
+        account.ports.delete(port.portId);
+        continue;
+      }
+      await this.enqueuePort(port, () => this.applyPortConfig(port, next.port));
+    }
+    if (!live || contextStale) {
+      await this.closeContext(account);
+      if (!live) {
+        account.lastError = undefined;
+        this.clearRetry(account);
+        this.emitStatus(account);
+        return;
+      }
+    }
+
+    try {
+      await this.openContext(account, mapping!);
+    } catch (error) {
+      account.lastError = `context: ${errorMessage(error)}`;
+      this.reportError(error, account.accountUri);
+      this.scheduleRetry(account);
+      this.emitStatus(account);
+      return;
+    }
+
+    let failed = false;
+    for (const [portId, next] of wanted) {
+      let port = account.ports.get(portId);
+      if (!port) {
+        port = this.createPort(account, next.port, next.input, next.output);
+        account.ports.set(portId, port);
+      }
+      if (port.sessionId || port.laneOpen) continue;
+      const started = await this.enqueuePort(port, () => this.startPort(port!, mapping!));
+      if (!started) failed = true;
+    }
+    if (failed) this.scheduleRetry(account);
+    else {
+      this.clearRetry(account);
+      account.retryDelayMs = INITIAL_RETRY_MS;
+    }
+    await this.resendTallyOnRuleChange(account, mapping!);
+    this.emitStatus(account);
+  }
+
+  /** New or changed GPO rules get the current state at once, not on the next change. */
+  private async resendTallyOnRuleChange(account: AccountRuntime, mapping: TalktomeAccountMapping): Promise<void> {
+    const rules = JSON.stringify(mapping.gpio.outputs);
+    if (account.tallyRules === rules) return;
+    const first = account.tallyRules === undefined;
+    account.tallyRules = rules;
+    if (first) return;
+    for (const port of account.ports.values()) {
+      await this.enqueuePort(port, async () => {
+        await this.emitTally(port, 'live', port.liveTally);
+        await this.emitTally(port, 'active', port.activeTally);
+      });
+    }
+  }
+
+  private async openContext(account: AccountRuntime, mapping: TalktomeAccountMapping): Promise<void> {
+    if (!account.contextOpen) {
+      await this.options.module.openContext(mapping.key);
+      account.contextOpen = true;
+      account.contextKey = mapping.key;
+    }
+    await this.options.module.configureContext(mapping.key, {
+      mixLocalCallers: mapping.mixLocalCallers,
+      bitrateBps: mapping.bitrateBps,
+    });
+  }
+
+  private async closeContext(account: AccountRuntime): Promise<void> {
+    if (!account.contextOpen || !account.contextKey) return;
+    const key = account.contextKey;
+    account.contextOpen = false;
+    account.contextKey = undefined;
+    await settle(this.options.module.closeContext(key), (error) =>
+      this.reportError(error, account.accountUri));
+  }
+
+  private scheduleRetry(account: AccountRuntime): void {
+    if (this.disposed || account.retryTimer || account.calls.size === 0) return;
+    const delay = account.retryDelayMs;
+    account.retryDelayMs = Math.min(MAX_RETRY_MS, Math.max(INITIAL_RETRY_MS, delay * 2));
+    account.retryTimer = setTimeout(() => {
+      account.retryTimer = undefined;
+      if (!this.active()) return;
+      void this.enqueueAccount(account, () => this.reconcileAccount(account));
+    }, delay);
+    account.retryTimer.unref?.();
+  }
+
+  private clearRetry(account: AccountRuntime): void {
+    if (account.retryTimer) clearTimeout(account.retryTimer);
+    account.retryTimer = undefined;
   }
 
   /**
-   * Keep the bridge registry entry fresh. Session SSE/heartbeat only update
-   * control-session liveness; the admin "Bridge Instances" row goes stale
-   * unless /announce is refreshed within BRIDGE_REGISTRY_STALE_MS (~45s).
+   * Which exposed account a talktome port uses, from the device ids talktome
+   * Admin assigned, and the channels it picked. Ports on devices of other
+   * bridges, or on no device, belong to no account.
    */
-  private startAnnounceKeepAlive(): void {
-    if (!this.options.announcement || this.disposed) return;
-    this.clearAnnounceKeepAlive();
-    this.announceTimer = setInterval(() => {
-      void this.refreshAnnouncement();
-    }, this.announceIntervalMs);
-    this.announceTimer.unref?.();
-  }
-
-  private clearAnnounceKeepAlive(): void {
-    if (this.announceTimer) clearInterval(this.announceTimer);
-    this.announceTimer = undefined;
-  }
-
-  private async refreshAnnouncement(): Promise<void> {
-    if (this.disposed || !this.options.announcement || this.announceInFlight) {
-      return;
+  private placePort(port: BridgePort): {
+    account?: string;
+    input?: [number, number] | null;
+    output?: [number, number] | null;
+    issue?: string;
+  } {
+    const inputDevice = parseDeviceId(port.input?.deviceId);
+    const outputDevice = port.kind === 'user' ? parseDeviceId(port.output?.deviceId) : undefined;
+    const inputKey = inputDevice?.direction === 'input' ? inputDevice.key : undefined;
+    const outputKey = outputDevice?.direction === 'output' ? outputDevice.key : undefined;
+    const key = inputKey ?? outputKey;
+    if (!key) return {};
+    const account = this.accountUriByKey(key);
+    if (!account) return {};
+    if (port.enabled === false) return { account, issue: 'Port is disabled in talktome' };
+    if (inputKey && outputKey && inputKey !== outputKey) {
+      return { account, issue: 'Input and output must use the same SIP account' };
     }
-    const announcement = this.options.announcement;
-    this.announceInFlight = (async () => {
-      try {
-        const response = await this.options.api.announce(announcement);
-        await this.options.callbacks?.onAnnouncement?.(response);
-        // Admin changes to port gain arrive with the 10 s keep-alive, like
-        // the official bridge-client's config poll.
-        if (response.config) await this.applyChangedPortLevels(response.config);
-      } catch (error) {
-        this.reportError(error);
-      }
-    })();
     try {
-      await this.announceInFlight;
-    } finally {
-      this.announceInFlight = undefined;
+      const input = inputKey ? channelSelection(port.input) : null;
+      const output = outputKey && port.kind === 'user' ? channelSelection(port.output) : null;
+      if (!input && !output) return { account, issue: 'No SIP channel selected' };
+      return { account, input, output };
+    } catch (error) {
+      return { account, issue: errorMessage(error) };
     }
   }
 
-  private async startRuntime(runtime: AccountRuntime): Promise<void> {
-    // A successful teardown leaves the phase as stopping until its caller
-    // chooses the next state. Resources, rather than that transient phase,
-    // are the authoritative barrier to starting a replacement.
-    if (
-      runtime.pendingTeardownReason ||
-      runtime.sessionId ||
-      runtime.contextOpen
-    ) {
-      return;
-    }
-    this.clearSetupRetry(runtime);
-    this.clearPttSafetyRetry(runtime);
-    runtime.pttSafetyRetryDelayMs = INITIAL_PTT_SAFETY_RETRY_MS;
-    const generation = ++runtime.generation;
-    runtime.phase = 'starting';
-    runtime.lastError = undefined;
-    runtime.lifecycleEvents.push({ event: 'session-starting' });
-    this.emitStatus(runtime);
+  // ---------------------------------------------------------------------
+  // Port lifecycle
+  // ---------------------------------------------------------------------
+
+  private createPort(
+    account: AccountRuntime,
+    port: BridgePort,
+    input: [number, number] | null,
+    output: [number, number] | null,
+  ): PortRuntime {
+    return {
+      account,
+      portId: port.id,
+      port,
+      input,
+      output,
+      phase: 'idle',
+      queue: Promise.resolve(),
+      generation: 0,
+      laneOpen: false,
+      consumers: new Map(),
+      eventTransport: 'disconnected',
+      pttSafetyRetryDelayMs: INITIAL_PTT_SAFETY_RETRY_MS,
+      talk: new Map(),
+      locks: new Map(),
+      tapStarts: new Map(),
+      pttLive: false,
+      pttOffPending: false,
+      reportedLock: false,
+      reportedTargets: '',
+      incomingTalkActive: false,
+      moduleReceiveActive: false,
+      receiveActiveProducers: new Set(),
+      activeTally: false,
+      liveTally: false,
+      panelSettings: emptyPanelSettings(),
+      targetAudioStates: new Map(),
+      lifecycleEvents: [],
+    };
+  }
+
+  /** Returns false when setup failed; resources are then released again. */
+  private async startPort(port: PortRuntime, mapping: TalktomeAccountMapping): Promise<boolean> {
+    if (port.sessionId || port.laneOpen) return true;
+    const generation = ++port.generation;
+    const key = port.account.key;
+    const user = port.port.kind === 'user';
+    port.phase = 'starting';
+    port.lastError = undefined;
+    port.lifecycleEvents.push({ event: 'session-starting' });
+    this.emitStatus(port.account);
     try {
-      await this.options.module.openContext(runtime.mapping.key);
-      runtime.contextOpen = true;
-      await this.options.module.configureContext(runtime.mapping.key, {
-        mixLocalCallers: runtime.mapping.mixLocalCallers,
-        bitrateBps: runtime.mapping.bitrateBps,
+      // A lane left by an earlier app process (baresip kept running) would
+      // keep its old transmit target and receive sources: start clean.
+      await this.options.module.closeLane(key, port.portId).catch(() => undefined);
+      await this.options.module.openLane(key, port.portId, {
+        input: port.input,
+        output: user ? port.output : null,
+        bitrateBps: mapping.bitrateBps,
       });
-      runtime.txGain = undefined;
-      await this.applyTransmitGain(runtime);
+      port.laneOpen = true;
+      port.txGain = undefined;
+      port.toneHz = undefined;
+      await this.applyInputProcessing(port);
 
-      const feedMapping = isFeedMapping(runtime.mapping);
-      const session = await this.options.api.createSession(
-        this.options.bridgeId,
-        feedMapping
-          ? { feedId: runtime.mapping.talktomeFeedId }
-          : { userId: runtime.mapping.talktomeUserId },
-      );
-      runtime.sessionId = session.sessionId;
-      runtime.panelSettings = normalizePanelSettings(session.panelSettings);
-      runtime.targetAudioStates = stateMap(
+      const session = await this.options.api.createSession(this.options.bridgeId, {
+        portId: port.portId,
+      });
+      port.sessionId = session.sessionId;
+      if (session.port.kind !== port.port.kind) {
+        throw new Error(`talktome port ${port.portId} is not a ${port.port.kind} port`);
+      }
+      port.panelSettings = normalizePanelSettings(session.panelSettings);
+      port.targetAudioStates = stateMap(
         (session.targetAudioStates ?? [])
           .map((state) => normalizeTargetAudioState(state))
           .filter((state): state is TargetAudioState => Boolean(state)),
       );
-      if (feedMapping) {
-        if (
-          session.port.kind !== 'feed' ||
-          session.port.feedId !== runtime.mapping.talktomeFeedId
-        ) {
-          throw new Error(
-            `Talktome feed ${runtime.mapping.talktomeFeedId} is not a bridge endpoint`,
-          );
-        }
-      } else if (session.port.kind !== 'user') {
-        throw new Error(`Talktome user ${runtime.mapping.talktomeUserId} is not a bridge endpoint`);
-      } else {
-        const missing = disallowedTalkTarget(session.port.triggerTargets, runtime.mapping);
-        if (missing) {
-          throw new Error(`Target ${missing.type}:${missing.id} is not allowed for this bridge endpoint`);
-        }
+      this.startEventSubscriber(port, generation);
+
+      if (port.input) {
+        const transport = await this.options.api.createPlainSendTransport(session.sessionId);
+        const producer = await this.options.api.createProducer(
+          session.sessionId, transport.payloadType, transport.ssrc);
+        port.producerId = producer.id;
+        const txIp = await resolveMediaEndpointIp(transport.ip);
+        await this.options.module.bindTransmit(key, port.portId, {
+          ip: txIp, port: transport.port, payloadType: transport.payloadType, ssrc: transport.ssrc,
+        });
+        // A feed streams continuously; a user producer starts paused.
+        await this.options.module.setTransmitMuted(key, port.portId, user);
+        if (!user) port.pttLive = true;
+        await this.dropSiblingConsumers(port);
       }
-      this.startEventSubscriber(runtime, generation);
-
-      const transport = await this.options.api.createPlainSendTransport(session.sessionId);
-      const producer = await this.options.api.createProducer(
-        session.sessionId,
-        transport.payloadType,
-        transport.ssrc,
-      );
-      runtime.producerId = producer.id;
-      const txIp = await resolveMediaEndpointIp(transport.ip);
-      await this.options.module.bindTransmit(runtime.mapping.key, {
-        ip: txIp,
-        port: transport.port,
-        payloadType: transport.payloadType,
-        ssrc: transport.ssrc,
-      });
-      await this.options.module.setTransmitMuted(runtime.mapping.key, !feedMapping);
-
-      if (feedMapping) {
-        runtime.pttLive = true;
-      } else {
+      if (user && port.output) {
         const active = await this.options.api.getActiveProducers(session.sessionId);
-        await this.reconcileProducers(runtime, active);
+        await this.reconcileProducers(port, active);
       }
-      this.startHeartbeat(runtime, generation);
-      runtime.phase = 'connected';
-      runtime.setupRetryDelayMs = INITIAL_SETUP_RETRY_MS;
-      runtime.lifecycleEvents.push({ event: 'session-connected' });
-      this.emitStatus(runtime);
-      // Always on opens talk as soon as the session is up.
-      if (!feedMapping && runtime.mapping.ptt.mode === 'always-on') {
-        await this.applyDesiredPttSafely(runtime);
-      }
+      this.startHeartbeat(port, generation);
+      port.phase = 'connected';
+      port.lifecycleEvents.push({ event: 'session-connected' });
+      this.syncAutoTalk(port);
+      await this.applyDesiredPttSafely(port);
+      this.emitStatus(port.account);
+      return true;
     } catch (error) {
-      runtime.lastError = errorMessage(error);
-      this.reportError(error, runtime.accountUri);
-      const completed = await this.teardownRuntime(runtime, 'setup-failed');
-      if (completed) {
-        runtime.phase = 'failed';
-        this.emitStatus(runtime);
-        this.scheduleSetupRetry(runtime);
-      }
+      const message = errorMessage(error);
+      this.reportError(error, port.account.accountUri);
+      await this.teardownPort(port, 'setup-failed');
+      port.phase = 'failed';
+      port.lastError = message;
+      this.emitStatus(port.account);
+      return false;
     }
   }
 
-  private startEventSubscriber(
-    runtime: AccountRuntime,
-    generation: number,
-  ): void {
-    if (!runtime.sessionId) return;
-    const sessionId = runtime.sessionId;
-    let subscriber!: BridgeEventSubscriber;
-    subscriber = new BridgeEventSubscriber({
+  /** Applies a changed talktome config that needs no new lane or session. */
+  private async applyPortConfig(port: PortRuntime, next: BridgePort): Promise<void> {
+    const previous = port.port;
+    port.port = next;
+    if (!port.laneOpen) return;
+    if (JSON.stringify(previous.audioLevels) !== JSON.stringify(next.audioLevels) ||
+        previous.testToneHz !== next.testToneHz) {
+      await this.applyInputProcessing(port);
+      await this.applyAllSourceGains(port);
+    }
+    if (next.kind === 'user') {
+      if (userTrigger(next)?.mode !== 'audio-level') {
+        if (port.vadTimer) clearTimeout(port.vadTimer);
+        port.vadTimer = undefined;
+        port.talk.delete('vad');
+      }
+      this.syncAutoTalk(port);
+      await this.applyDesiredPttSafely(port);
+    }
+    this.emitStatus(port.account);
+  }
+
+  /** Always-on talks to the port's talk group whenever the session is up. */
+  private syncAutoTalk(port: PortRuntime): void {
+    if (port.sessionId && userTrigger(port.port)?.mode === 'always-on') {
+      port.talk.set('auto', { kind: 'group' });
+    } else {
+      port.talk.delete('auto');
+    }
+  }
+
+  private async teardownPort(port: PortRuntime, reason: string): Promise<void> {
+    port.generation += 1;
+    const key = port.account.contextKey ?? port.account.key;
+    if (port.sessionId || port.laneOpen) port.phase = 'stopping';
+    if (port.heartbeatTimer) clearInterval(port.heartbeatTimer);
+    if (port.vadTimer) clearTimeout(port.vadTimer);
+    this.clearPttSafetyRetry(port);
+    port.heartbeatTimer = undefined;
+    port.vadTimer = undefined;
+    port.subscriber?.stop(reason);
+    port.subscriber = undefined;
+    port.eventTransport = 'disconnected';
+    port.talk.clear();
+    port.locks.clear();
+    port.tapStarts.clear();
+
+    const sessionId = port.sessionId;
+    if (sessionId && port.producerId && port.port.kind === 'user') {
+      await this.applyPttOff(port, false).catch((error) =>
+        this.reportError(error, port.account.accountUri));
+    }
+    for (const producerId of [...port.consumers.keys()]) {
+      await this.removeConsumer(port, producerId, false);
+    }
+    if (sessionId) {
+      // talktome also closes a session when its last event stream ends.
+      await settle(this.options.api.deleteSession(sessionId, reason), (error) => {
+        if (!isSessionAbsentError(error)) this.reportError(error, port.account.accountUri);
+      });
+    }
+    if (port.laneOpen && port.account.contextOpen) {
+      await settle(this.options.module.closeLane(key, port.portId), (error) =>
+        this.reportError(error, port.account.accountUri));
+    }
+    port.laneOpen = false;
+    port.sessionId = undefined;
+    port.producerId = undefined;
+    port.consumers.clear();
+    port.receiveActiveProducers.clear();
+    port.pttLive = false;
+    port.pttOffPending = false;
+    port.reportedLock = false;
+    port.reportedTargets = '';
+    port.incomingTalkActive = false;
+    port.moduleReceiveActive = false;
+    port.replyTarget = undefined;
+    port.inputLevelDb = undefined;
+    port.warning = undefined;
+    port.phase = 'idle';
+    await this.updateActiveTally(port);
+    await this.updateLiveTally(port);
+  }
+
+  /** talktome lost the session (restart, kick): rebuild it, the call stays. */
+  private async recoverPort(port: PortRuntime, reason: string, detail: string): Promise<void> {
+    this.reportError(new Error(`${port.portId}: ${detail}`), port.account.accountUri);
+    await this.teardownPort(port, reason);
+    port.phase = 'failed';
+    port.lastError = `${detail}; reconnecting`;
+    this.emitStatus(port.account);
+    this.scheduleRetry(port.account);
+  }
+
+  private startHeartbeat(port: PortRuntime, generation: number): void {
+    if (port.heartbeatTimer) clearInterval(port.heartbeatTimer);
+    port.heartbeatTimer = setInterval(() => {
+      if (port.generation !== generation) return;
+      void this.enqueuePort(port, async () => {
+        if (port.generation === generation) await this.sendHeartbeat(port);
+      });
+    }, this.heartbeatIntervalMs);
+    port.heartbeatTimer.unref?.();
+  }
+
+  private async sendHeartbeat(port: PortRuntime): Promise<void> {
+    if (!port.sessionId) return;
+    let module: JsonObject | null = null;
+    try {
+      module = laneStats(await this.options.module.getStats(port.account.key), port.portId);
+    } catch (error) {
+      this.reportError(error, port.account.accountUri);
+    }
+    const lifecycleEvents = port.lifecycleEvents.splice(0, 20);
+    // talktome watches these counters for stalls, like the official client's.
+    const lane = Array.isArray(module?.lanes) ? module.lanes[0] as JsonObject | undefined : undefined;
+    const sources = Array.isArray(module?.sources) ? module.sources as JsonObject[] : [];
+    const outputs = [...port.consumers.values()].map((binding) => {
+      const source = sources.find((entry) => entry.producerId === binding.sourceId);
+      return {
+        streamId: binding.producerId,
+        decodedFrames: numberField(source?.rxPackets),
+        rmsDb: clampDb(binding.levelDb),
+        peakDb: clampDb(binding.levelDb),
+      };
+    });
+    try {
+      await this.options.api.heartbeat(port.sessionId, {
+        mediaDiagnostics: {
+          ...(port.input
+            ? {
+                input: {
+                  capturedFrames: numberField((lane?.tx as JsonObject | undefined)?.packets),
+                  rmsDb: clampDb(port.inputLevelDb),
+                  peakDb: clampDb(port.inputLevelDb),
+                },
+              }
+            : {}),
+          outputs,
+          errors: port.lastError ? [port.lastError] : [],
+          module,
+        },
+        lifecycleEvents,
+      });
+      if (port.phase === 'degraded' && !port.pttOffPending) {
+        port.phase = 'connected';
+        port.lastError = undefined;
+        this.emitStatus(port.account);
+      }
+    } catch (error) {
+      if (isSessionAbsentError(error)) {
+        await this.recoverPort(port, 'session-absent', `heartbeat: ${errorMessage(error)}`);
+        return;
+      }
+      port.phase = 'degraded';
+      port.lastError = `heartbeat: ${errorMessage(error)}`;
+      this.reportError(error, port.account.accountUri);
+      this.emitStatus(port.account);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Control events
+  // ---------------------------------------------------------------------
+
+  private startEventSubscriber(port: PortRuntime, generation: number): void {
+    if (!port.sessionId) return;
+    const sessionId = port.sessionId;
+    const current = () => port.generation === generation && port.sessionId === sessionId && !this.disposed;
+    const subscriber: BridgeEventSubscriber = new BridgeEventSubscriber({
       api: this.options.api,
       sessionId,
       pollIntervalMs: this.options.eventPollIntervalMs,
       reconcileIntervalMs: this.options.eventReconcileIntervalMs,
       sseIdleTimeoutMs: this.options.eventIdleTimeoutMs,
       onEvent: (event) => {
-        if (!this.isCurrentSession(runtime, generation, sessionId, subscriber)) {
-          return;
-        }
-        return this.enqueue(runtime, async () => {
-          if (!this.isCurrentSession(runtime, generation, sessionId, subscriber)) {
-            return;
-          }
-          await this.handleControlEvent(runtime, event);
+        if (!current() || port.subscriber !== subscriber) return;
+        return this.enqueuePort(port, async () => {
+          if (current() && port.subscriber === subscriber) await this.handleControlEvent(port, event);
         });
       },
-      ...(isFeedMapping(runtime.mapping)
-        ? {}
-        : {
+      ...(port.port.kind === 'user' && port.output
+        ? {
             onReconcile: (active: BridgeActiveProducer[]) => {
-              if (!this.isCurrentSession(runtime, generation, sessionId, subscriber)) {
-                return;
-              }
-              return this.enqueue(runtime, async () => {
-                if (!this.isCurrentSession(runtime, generation, sessionId, subscriber)) {
-                  return;
-                }
-                await this.reconcileProducers(runtime, active);
+              if (!current()) return;
+              return this.enqueuePort(port, async () => {
+                if (current()) await this.reconcileProducers(port, active);
               });
             },
-          }),
+          }
+        : {}),
       onError: (error, source) => {
-        if (!this.isCurrentSession(runtime, generation, sessionId, subscriber)) {
-          return;
-        }
-        if (runtime.phase === 'stopping' || runtime.phase === 'idle') return;
-        void this.enqueue(runtime, async () => {
-          if (!this.isCurrentSession(runtime, generation, sessionId, subscriber)) {
+        if (!current()) return;
+        void this.enqueuePort(port, async () => {
+          if (!current()) return;
+          if (isSessionAbsentError(error)) {
+            await this.recoverPort(port, 'session-absent', `${source}: ${errorMessage(error)}`);
             return;
           }
-          if (runtime.phase === 'stopping' || runtime.phase === 'idle') return;
-          if (await this.recoverAbsentSession(runtime, error, source)) {
-            return;
-          }
-          this.reportError(error, runtime.accountUri);
-          if (runtime.phase === 'connected') runtime.phase = 'degraded';
-          runtime.lastError = `${source}: ${errorMessage(error)}`;
-          this.emitStatus(runtime);
+          this.reportError(error, port.account.accountUri);
+          if (port.phase === 'connected') port.phase = 'degraded';
+          port.lastError = `${source}: ${errorMessage(error)}`;
+          this.emitStatus(port.account);
         });
       },
       onTransportChange: (transport) => {
-        if (!this.isCurrentSession(runtime, generation, sessionId, subscriber)) {
-          return;
-        }
-        void this.enqueue(runtime, async () => {
-          if (!this.isCurrentSession(runtime, generation, sessionId, subscriber)) {
-            return;
-          }
-          runtime.eventTransport = transport;
-          this.emitStatus(runtime);
-        });
+        if (!current()) return;
+        port.eventTransport = transport;
+        this.emitStatus(port.account);
       },
       onTransportLoss: (error) => {
-        if (!this.isCurrentSession(runtime, generation, sessionId, subscriber)) {
-          return;
-        }
-        return this.enqueue(runtime, async () => {
-          if (!this.isCurrentSession(runtime, generation, sessionId, subscriber)) {
+        if (!current()) return;
+        return this.enqueuePort(port, async () => {
+          if (!current()) return;
+          if (isSessionAbsentError(error)) {
+            await this.recoverPort(port, 'session-absent', `event transport: ${errorMessage(error)}`);
             return;
           }
-          await this.handleEventTransportLoss(runtime, error);
+          // Remote presses cannot be released while events are lost.
+          for (const source of [...port.talk.keys()]) {
+            if (source.startsWith('api') || source === 'panel') port.talk.delete(source);
+          }
+          port.locks.delete('api');
+          port.locks.delete('panel');
+          port.phase = 'degraded';
+          port.lastError = `event transport lost: ${errorMessage(error)}`;
+          await this.applyDesiredPttSafely(port);
+          this.emitStatus(port.account);
         });
       },
     });
-    runtime.subscriber = subscriber;
+    port.subscriber = subscriber;
     subscriber.start();
   }
 
-  private async handleControlEvent(
-    runtime: AccountRuntime,
-    event: BridgeControlEvent,
-  ): Promise<void> {
-    if (!runtime.sessionId) return;
-    const feedMapping = isFeedMapping(runtime.mapping);
+  private async handleControlEvent(port: PortRuntime, event: BridgeControlEvent): Promise<void> {
+    if (!port.sessionId) return;
+    const user = port.port.kind === 'user';
     switch (event.event) {
       case 'new-producer': {
-        if (feedMapping) break;
         const producer = producerFromPayload(event.payload);
-        if (producer && !producer.retainOnly) {
-          await this.ensureConsumer(runtime, producer);
+        if (user && port.output && producer && !producer.retainOnly) {
+          await this.ensureConsumer(port, producer).catch((error) => {
+            port.phase = 'degraded';
+            port.lastError = `consumer ${producer.producerId}: ${errorMessage(error)}`;
+            this.reportError(error, port.account.accountUri);
+          });
         }
         break;
       }
       case 'producer-closed': {
-        if (feedMapping) break;
         const producerId = stringProperty(event.payload, 'producerId');
-        if (producerId) await this.removeConsumer(runtime, producerId, true);
+        if (producerId) await this.removeConsumer(port, producerId, true);
         break;
       }
       case 'consumer-closed': {
-        if (feedMapping) break;
         const consumerId = stringProperty(event.payload, 'consumerId');
-        const producerId =
-          stringProperty(event.payload, 'producerId') ||
-          (consumerId
-            ? [...runtime.consumers.values()].find(
-                (binding) => binding.consumerId === consumerId,
-              )?.producerId
-            : undefined);
-        if (producerId) {
-          const binding = runtime.consumers.get(producerId);
-          if (!consumerId || binding?.consumerId === consumerId) {
-            runtime.consumers.delete(producerId);
-            runtime.receiveActiveProducers.delete(producerId);
-            await settle(
-              this.options.module.removeSource(runtime.mapping.key, producerId),
-              (error) => this.reportError(error, runtime.accountUri),
-            );
-            await this.updateActiveTally(runtime);
-            this.emitStatus(runtime);
-          }
+        const producerId = stringProperty(event.payload, 'producerId') ??
+          [...port.consumers.values()].find((binding) => binding.consumerId === consumerId)?.producerId;
+        const binding = producerId ? port.consumers.get(producerId) : undefined;
+        if (producerId && binding && (!consumerId || binding.consumerId === consumerId)) {
+          await this.removeConsumer(port, producerId, true);
         }
         break;
       }
       case 'incoming-talk-state': {
-        if (feedMapping) break;
+        if (!user) break;
         const payload = event.payload as BridgeIncomingTalkStatePayload;
-        runtime.incomingTalkActive = Boolean(payload.state?.addressedNow?.length);
-        runtime.replyTarget = replyTargetFromEntry(payload.state?.replyTarget);
-        await this.updateActiveTally(runtime);
+        port.incomingTalkActive = Boolean(payload.state?.addressedNow?.length);
+        port.replyTarget = replyTargetFromEntry(payload.state?.replyTarget);
+        await this.updateActiveTally(port);
         // A held Reply follows the newest caller.
-        if (runtime.replyActive) await this.applyDesiredPttSafely(runtime);
+        if ([...port.talk.values(), ...port.locks.values()].some((sel) => sel.kind === 'reply')) {
+          await this.applyDesiredPttSafely(port);
+        }
         break;
       }
       case 'api-talk-command':
-        if (!feedMapping) {
-          await this.handleApiTalkCommand(
-            runtime,
-            event.payload as unknown as BridgeTalkCommandPayload,
-          );
-        }
+        await this.handleApiTalkCommand(port, event.payload as unknown as BridgeTalkCommandPayload);
         break;
       case 'api-target-audio-command':
-        await this.handleTargetAudioCommand(
-          runtime,
-          event.payload as unknown as BridgeTargetAudioCommandPayload,
-        );
+        await this.handleTargetAudioCommand(port, event.payload as unknown as BridgeTargetAudioCommandPayload);
         break;
       case 'panel-command':
-        await this.handlePanelCommand(
-          runtime,
-          event.payload as unknown as BridgePanelCommandPayload,
-        );
+        await this.handlePanelCommand(port, event.payload as unknown as BridgePanelCommandPayload);
         break;
       case 'panel-state-request':
-        await this.sendPanelResult(runtime, {}, { ok: true });
+        await this.sendPanelResult(port, {}, { ok: true });
         break;
       case 'session-kicked':
-        runtime.lastError =
-          stringProperty(event.payload, 'reason') || 'Talktome session was kicked';
-        if (await this.teardownRuntime(runtime, 'session-kicked')) {
-          runtime.phase = 'failed';
-          this.emitStatus(runtime);
-          this.scheduleSetupRetry(runtime);
-        }
+        await this.recoverPort(
+          port, 'session-kicked', stringProperty(event.payload, 'reason') || 'talktome closed the session');
         break;
       default:
         break;
     }
   }
 
-  private async reconcileProducers(
-    runtime: AccountRuntime,
-    activeProducers: BridgeActiveProducer[],
-  ): Promise<void> {
-    if (!runtime.sessionId) return;
+  // ---------------------------------------------------------------------
+  // Receive path
+  // ---------------------------------------------------------------------
+
+  private async reconcileProducers(port: PortRuntime, activeProducers: BridgeActiveProducer[]): Promise<void> {
+    if (!port.sessionId || !port.output) return;
     const activeById = new Map(
       activeProducers
-        .filter((producer) => producer.producerId && producer.producerId !== runtime.producerId)
+        .filter((producer) => producer.producerId && !this.isOwnProducer(port.account, producer.producerId))
         .map((producer) => [producer.producerId, producer]),
     );
-
     for (const producer of activeById.values()) {
-      // talktome v1.1.1: paused talk producers stay in active-producers with
-      // retainOnly so existing consumers survive PTT gaps. Do not create new
-      // consumers for those entries (matches official bridge-client).
+      // Paused talk producers stay listed with retainOnly so existing
+      // consumers survive PTT gaps; they get no new consumer.
       if (producer.retainOnly) continue;
       try {
-        await this.ensureConsumer(runtime, producer);
+        await this.ensureConsumer(port, producer);
       } catch (error) {
-        runtime.phase = 'degraded';
-        runtime.lastError = `consumer ${producer.producerId}: ${errorMessage(error)}`;
-        this.reportError(error, runtime.accountUri);
+        port.phase = 'degraded';
+        port.lastError = `consumer ${producer.producerId}: ${errorMessage(error)}`;
+        this.reportError(error, port.account.accountUri);
       }
     }
-    for (const producerId of [...runtime.consumers.keys()]) {
-      if (!activeById.has(producerId)) await this.removeConsumer(runtime, producerId);
+    for (const producerId of [...port.consumers.keys()]) {
+      if (!activeById.has(producerId)) await this.removeConsumer(port, producerId, false);
     }
-    this.emitStatus(runtime);
+    this.emitStatus(port.account);
   }
 
   /**
-   * Load-bearing reserve-first sequence:
-   * module reserve -> HTTP consumer -> module activation/probe -> HTTP resume.
+   * A port never plays a producer of its own SIP account: ch2's caller audio
+   * would otherwise come back on ch1 when both ports share a conference.
    */
-  private async ensureConsumer(
-    runtime: AccountRuntime,
-    producer: BridgeActiveProducer,
-  ): Promise<void> {
-    if (!runtime.sessionId || runtime.consumers.has(producer.producerId)) return;
+  private isOwnProducer(account: AccountRuntime, producerId: string): boolean {
+    return [...account.ports.values()].some((port) => port.producerId === producerId);
+  }
+
+  private async dropSiblingConsumers(port: PortRuntime): Promise<void> {
+    if (!port.producerId) return;
+    for (const sibling of port.account.ports.values()) {
+      if (sibling === port || !sibling.consumers.has(port.producerId)) continue;
+      const producerId = port.producerId;
+      await this.enqueuePort(sibling, () => this.removeConsumer(sibling, producerId, false));
+    }
+  }
+
+  /** Load-bearing order: module reserve -> consumer -> module activation/probe -> resume. */
+  private async ensureConsumer(port: PortRuntime, producer: BridgeActiveProducer): Promise<void> {
+    if (!port.sessionId || port.consumers.has(producer.producerId)) return;
+    if (this.isOwnProducer(port.account, producer.producerId)) return;
+    const key = port.account.key;
     const producerId = producer.producerId;
-    const reservation = await this.options.module.reserveSource(
-      runtime.mapping.key,
-      producerId,
-    );
+    const sourceId = `${port.portId}/${producerId}`;
+    await this.options.module.reserveSource(key, port.portId, sourceId);
     let consumer: BridgeConsumer | undefined;
-    let moduleSourceAdded = false;
     try {
-      consumer = await this.options.api.createConsumer(runtime.sessionId, producerId);
-      const opus =
-        consumer.rtpParameters.codecs.find(
-          (codec) => codec.mimeType.toLowerCase() === 'audio/opus',
-        ) ?? consumer.rtpParameters.codecs[0];
+      consumer = await this.options.api.createConsumer(port.sessionId, producerId);
+      const opus = consumer.rtpParameters.codecs.find(
+        (codec) => codec.mimeType.toLowerCase() === 'audio/opus') ?? consumer.rtpParameters.codecs[0];
       if (!opus) throw new Error('Consumer response contains no RTP codec');
       const ssrc = consumer.rtpParameters.encodings[0]?.ssrc;
       const rxIp = await resolveMediaEndpointIp(consumer.transport.ip);
-      await this.options.module.addSource(runtime.mapping.key, {
-        producerId,
+      await this.options.module.addSource(key, {
+        producerId: sourceId,
         ip: rxIp,
         port: consumer.transport.port,
         payloadType: opus.payloadType,
         ...(ssrc === undefined ? {} : { ssrc }),
       });
-      moduleSourceAdded = true;
       const binding: ConsumerBinding = {
         producerId,
+        sourceId,
         consumerId: consumer.id,
-        localRecvPort: reservation.localRecvPort,
         source: sourceIdentityFromProducer(producer),
       };
       // Set the gain before audio flows, so a muted member is never heard.
-      await this.applySourceGain(runtime, binding);
-      await this.options.api.resumeConsumer(runtime.sessionId, consumer.id);
-      runtime.consumers.set(producerId, binding);
-      runtime.lifecycleEvents.push({
-        event: 'consumer-added',
-        detail: producerId,
-      });
-      this.emitStatus(runtime);
+      await this.applySourceGain(port, binding);
+      await this.options.api.resumeConsumer(port.sessionId, consumer.id);
+      port.consumers.set(producerId, binding);
+      port.lifecycleEvents.push({ event: 'consumer-added', detail: producerId });
+      this.emitStatus(port.account);
     } catch (error) {
       if (consumer) {
-        await settle(
-          this.options.api.deleteConsumer(runtime.sessionId, consumer.id),
-          (cleanupError) => this.reportError(cleanupError, runtime.accountUri),
-        );
+        await settle(this.options.api.deleteConsumer(port.sessionId, consumer.id), (cleanup) =>
+          this.reportError(cleanup, port.account.accountUri));
       }
-      if (moduleSourceAdded || reservation.localRecvPort) {
-        await settle(
-          this.options.module.removeSource(runtime.mapping.key, producerId),
-          (cleanupError) => this.reportError(cleanupError, runtime.accountUri),
-        );
-      }
+      await settle(this.options.module.removeSource(key, sourceId), (cleanup) =>
+        this.reportError(cleanup, port.account.accountUri));
       throw error;
     }
   }
 
-  private async removeConsumer(
-    runtime: AccountRuntime,
-    producerId: string,
-    serverAlreadyClosed = false,
-  ): Promise<void> {
-    const binding = runtime.consumers.get(producerId);
-    runtime.consumers.delete(producerId);
-    runtime.receiveActiveProducers.delete(producerId);
-    const operations: Promise<unknown>[] = [
-      this.options.module.removeSource(runtime.mapping.key, producerId),
-    ];
-    if (binding && runtime.sessionId && !serverAlreadyClosed) {
-      operations.push(
-        this.options.api.deleteConsumer(runtime.sessionId, binding.consumerId),
-      );
+  private async removeConsumer(port: PortRuntime, producerId: string, serverClosed: boolean): Promise<void> {
+    const binding = port.consumers.get(producerId);
+    port.consumers.delete(producerId);
+    port.receiveActiveProducers.delete(producerId);
+    if (!binding) return;
+    const operations: Promise<unknown>[] = [];
+    if (port.account.contextOpen) {
+      operations.push(this.options.module.removeSource(port.account.key, binding.sourceId));
     }
-    const results = await Promise.allSettled(operations);
-    for (const result of results) {
-      if (result.status === 'rejected') this.reportError(result.reason, runtime.accountUri);
+    if (port.sessionId && !serverClosed) {
+      operations.push(this.options.api.deleteConsumer(port.sessionId, binding.consumerId));
     }
-    await this.updateActiveTally(runtime);
-    this.emitStatus(runtime);
+    for (const result of await Promise.allSettled(operations)) {
+      if (result.status === 'rejected' && !isSessionAbsentError(result.reason)) {
+        this.reportError(result.reason, port.account.accountUri);
+      }
+    }
+    await this.updateActiveTally(port);
+    this.emitStatus(port.account);
   }
 
-  private async handleApiTalkCommand(
-    runtime: AccountRuntime,
-    command: BridgeTalkCommandPayload,
-  ): Promise<void> {
-    const commandId = command.commandId;
-    const previousApiPressed = runtime.apiPressed;
-    const previousLocked = runtime.locked;
-    let attemptedDesiredOn: boolean | undefined;
-    let result: { ok: boolean; reason?: string } = { ok: true };
+  /** Port input gain, mute and test tone from talktome Admin. */
+  private async applyInputProcessing(port: PortRuntime): Promise<void> {
+    if (!port.laneOpen || !port.input) return;
+    const key = port.account.key;
+    const gain = portLevelGain(port.port.audioLevels?.input);
+    if (gain !== (port.txGain ?? 1)) {
+      try {
+        await this.options.module.setTransmitGain(key, port.portId, gain);
+        port.txGain = gain;
+      } catch (error) {
+        this.reportError(error, port.account.accountUri);
+      }
+    }
+    const tone = [400, 1000].includes(Number(port.port.testToneHz)) ? Number(port.port.testToneHz) : 0;
+    if (tone !== (port.toneHz ?? 0)) {
+      try {
+        await this.options.module.setTestTone(key, port.portId, tone);
+        port.toneHz = tone;
+      } catch (error) {
+        this.reportError(error, port.account.accountUri);
+      }
+    }
+  }
+
+  private async applyAllSourceGains(port: PortRuntime): Promise<void> {
+    for (const binding of port.consumers.values()) await this.applySourceGain(port, binding);
+  }
+
+  /** Target volume x member level x port output gain; failures keep full level. */
+  private async applySourceGain(port: PortRuntime, binding: ConsumerBinding): Promise<void> {
+    if (port.port.kind !== 'user') return;
+    const gain = Math.min(
+      100,
+      sourceGain(port.port.userId, binding.source, port.targetAudioStates, port.panelSettings) *
+        portLevelGain(port.port.audioLevels?.output),
+    );
+    if (gain === (binding.gain ?? 1)) return;
     try {
+      await this.options.module.setSourceGain(port.account.key, binding.sourceId, gain);
+      binding.gain = gain;
+    } catch (error) {
+      this.reportError(error, port.account.accountUri);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Talk
+  // ---------------------------------------------------------------------
+
+  private async applyGpioInput(
+    port: PortRuntime,
+    rule: TalktomeGpioInputRule,
+    callId: string,
+    pressed: boolean,
+  ): Promise<void> {
+    if (port.port.kind !== 'user') return;
+    const selection: TalkSelection = rule.talkTo.kind === 'targets'
+      ? { kind: 'targets', targets: rule.talkTo.targets.map((target) => ({ ...target })) }
+      : rule.talkTo.kind === 'reply'
+        ? { kind: 'reply' }
+        : { kind: 'group' };
+    const momentary = `gpio:${rule.gpi}:${callId}`;
+    const latch = `gpio:${rule.gpi}`;
+    switch (rule.action) {
+      case 'ptt':
+        if (pressed) port.talk.set(momentary, selection);
+        else port.talk.delete(momentary);
+        break;
+      case 'latch':
+        if (!pressed) return;
+        if (port.locks.has(latch)) port.locks.delete(latch);
+        else port.locks.set(latch, selection);
+        break;
+      case 'ptt-tap-lock':
+        if (pressed) {
+          if (port.locks.delete(latch)) {
+            // This press only releases the latch; its release does nothing.
+            port.tapStarts.delete(momentary);
+            break;
+          }
+          port.talk.set(momentary, selection);
+          port.tapStarts.set(momentary, Date.now());
+        } else {
+          const started = port.tapStarts.get(momentary);
+          port.tapStarts.delete(momentary);
+          if (!port.talk.delete(momentary)) break;
+          if (started !== undefined && Date.now() - started < TAP_TO_LOCK_MS) {
+            port.locks.set(latch, selection);
+          }
+        }
+        break;
+    }
+    await this.applyDesiredPttSafely(port);
+  }
+
+  private async handleApiTalkCommand(port: PortRuntime, command: BridgeTalkCommandPayload): Promise<void> {
+    let result: { ok: boolean; reason?: string } = { ok: true };
+    const previousTalk = new Map(port.talk);
+    const previousLocks = new Map(port.locks);
+    try {
+      if (port.port.kind !== 'user') throw new Error('feed-bridge-port');
       if (!['press', 'release', 'lock-toggle'].includes(command.action)) {
         throw new Error('Unsupported talk command action');
       }
-      if (command.targetType) this.assertTalkTarget(runtime, command.targetType, command.targetId);
-      const attemptedApiPressed =
-        command.action === 'press'
-          ? true
-          : command.action === 'release'
-            ? false
-            : previousApiPressed;
-      const attemptedLocked =
-        command.action === 'lock-toggle' ? !previousLocked : previousLocked;
-      attemptedDesiredOn = this.desiredPtt(
-        runtime,
-        attemptedApiPressed,
-        attemptedLocked,
-      );
-      runtime.apiPressed = attemptedApiPressed;
-      runtime.locked = attemptedLocked;
-      this.noteReply(runtime, command.action !== 'release', command.targetType);
-      await this.applyDesiredPtt(runtime);
-    } catch (error) {
-      // Rejecting an attempted ON state also rejects this command as a future
-      // activation source. A close-only rollback retry may still run, but it
-      // can then reopen only for sources that existed independently.
-      if (attemptedDesiredOn) {
-        runtime.apiPressed = previousApiPressed;
-        runtime.locked = previousLocked;
+      const source = `api:${command.inputKey ?? ''}`;
+      if (command.action === 'press') {
+        port.talk.set(source, this.commandSelection(port, command.targetType, command.targetId));
+      } else if (command.action === 'release') {
+        const held = port.talk.get(source);
+        port.talk.delete(source);
+        // talktome marks a tap with tapToLock when the user enabled it.
+        if (command.tapToLock === true && held) port.locks.set('api', held);
+      } else if (port.locks.has('api')) {
+        port.locks.delete('api');
+      } else {
+        port.locks.set('api', this.commandSelection(port, command.targetType, command.targetId));
       }
+      await this.applyDesiredPtt(port);
+    } catch (error) {
+      port.talk = previousTalk;
+      port.locks = previousLocks;
       result = { ok: false, reason: errorMessage(error) };
-      this.reportError(error, runtime.accountUri);
+      await this.applyDesiredPttSafely(port);
     }
-    if (commandId && runtime.sessionId) {
+    if (command.commandId && port.sessionId) {
       await settle(
-        this.options.api.sendCommandResult(runtime.sessionId, {
-          commandId,
+        this.options.api.sendCommandResult(port.sessionId, {
+          commandId: command.commandId,
           ok: result.ok,
           action: command.action,
           ...(command.targetType ? { targetType: command.targetType } : {}),
           ...(command.targetId === undefined ? {} : { targetId: command.targetId }),
           ...(result.reason ? { reason: result.reason } : {}),
         }),
-        (error) => this.reportError(error, runtime.accountUri),
+        (error) => this.reportError(error, port.account.accountUri),
       );
     }
   }
 
-  private async handleTargetAudioCommand(
-    runtime: AccountRuntime,
-    command: BridgeTargetAudioCommandPayload,
-  ): Promise<void> {
-    let result: TalktomeTargetAudioResult & { volume?: number; muted?: boolean };
+  /**
+   * Target of a Companion/API or panel press: Reply, one allowed user or
+   * conference, or the port's talk group when the command names none.
+   */
+  private commandSelection(port: PortRuntime, targetType?: string, targetId?: number): TalkSelection {
+    if (targetType === 'reply') {
+      if (!port.replyTarget) throw new Error('No caller to reply to');
+      return { kind: 'reply' };
+    }
+    if (!targetType) return { kind: 'group' };
+    if (targetType !== 'user' && targetType !== 'conference') throw new Error('Invalid talk target');
+    const target: TalktomeTarget = { type: targetType, id: Number(targetId) };
+    if (!this.allowedTarget(port, target)) {
+      throw new Error('Requested talk target is not allowed for this bridge port');
+    }
+    return { kind: 'targets', targets: [target] };
+  }
+
+  private allowedTarget(port: PortRuntime, target: TalktomeTarget): boolean {
+    if (port.port.kind !== 'user') return false;
+    return port.port.triggerTargets.some((allowed) => sameTalktomeTarget(allowed, target));
+  }
+
+  private async handleTargetAudioCommand(port: PortRuntime, command: BridgeTargetAudioCommandPayload): Promise<void> {
+    let result: { ok: boolean; reason?: string; volume?: number; muted?: boolean };
     try {
-      if (this.options.callbacks?.onTargetAudioCommand) {
-        result = await this.options.callbacks.onTargetAudioCommand(runtime.accountUri, command);
-        if (!result || typeof result.ok !== 'boolean') {
-          throw new Error('Target audio callback returned an invalid result');
-        }
-      } else if (isFeedMapping(runtime.mapping)) {
-        result = { ok: false, reason: 'feed-bridge-port' };
-      } else {
-        const state = applyTargetAudioCommand(runtime.targetAudioStates, command);
-        await this.applyAllSourceGains(runtime);
-        result = { ok: true, volume: state.volume, muted: state.muted };
-      }
+      if (port.port.kind !== 'user') throw new Error('feed-bridge-port');
+      const state = applyTargetAudioCommand(port.targetAudioStates, command);
+      await this.applyAllSourceGains(port);
+      result = { ok: true, volume: state.volume, muted: state.muted };
     } catch (error) {
       result = { ok: false, reason: errorMessage(error) };
-      this.reportError(error, runtime.accountUri);
     }
-    if (command.commandId && runtime.sessionId) {
+    if (command.commandId && port.sessionId) {
       await settle(
-        this.options.api.sendCommandResult(runtime.sessionId, {
+        this.options.api.sendCommandResult(port.sessionId, {
           commandId: command.commandId,
           ok: result.ok,
           action: command.action,
@@ -1086,47 +1416,41 @@ export class TalktomeBridgeOrchestrator {
           ...(result.reason ? { reason: result.reason } : {}),
           ...(result.volume === undefined ? {} : { volume: result.volume }),
           ...(result.muted === undefined ? {} : { muted: result.muted }),
-          // Companion changes show up in an open remote panel too.
-          ...(result.ok ? { report: this.panelReport(runtime) } : {}),
+          ...(result.ok ? { report: this.panelReport(port) } : {}),
         }),
-        (error) => this.reportError(error, runtime.accountUri),
+        (error) => this.reportError(error, port.account.accountUri),
       );
     }
   }
 
   /**
-   * Remote panel change for this bridge user, as the official bridge-client
-   * handles it. Every command is answered, otherwise talktome reports
-   * "Bridge did not confirm the change" after its 5 s timeout.
+   * Remote panel change for this bridge user. Every command is answered,
+   * otherwise talktome reports "Bridge did not confirm the change".
    */
-  private async handlePanelCommand(
-    runtime: AccountRuntime,
-    command: BridgePanelCommandPayload,
-  ): Promise<void> {
+  private async handlePanelCommand(port: PortRuntime, command: BridgePanelCommandPayload): Promise<void> {
     let result: { ok: boolean; reason?: string; message?: string } = { ok: true };
     try {
-      if (isFeedMapping(runtime.mapping)) throw new Error('feed-bridge-port');
+      if (port.port.kind !== 'user') throw new Error('feed-bridge-port');
       if (command.kind !== 'talk' && command.panelSettings) {
-        runtime.panelSettings = normalizePanelSettings(command.panelSettings);
+        port.panelSettings = normalizePanelSettings(command.panelSettings);
       }
       switch (command.kind) {
         case 'target-audio': {
           const state = normalizeTargetAudioState(command.audio);
           const key = state && targetAudioKey(state.targetType, state.targetId);
           if (!state || !key) throw new Error('Invalid audio target');
-          runtime.targetAudioStates.set(key, state);
-          await this.applyAllSourceGains(runtime);
+          port.targetAudioStates.set(key, state);
+          await this.applyAllSourceGains(port);
           break;
         }
         case 'preferences':
           if (Object.keys(command.patch ?? {}).some((key) => key.startsWith('preferredAudio'))) {
-            throw new Error('Bridge audio devices are configured in baresipui');
+            throw new Error('Bridge audio devices are configured in talktome Admin');
           }
-          // Member levels and listen exclusions live in the new storage.
-          await this.applyAllSourceGains(runtime);
+          await this.applyAllSourceGains(port);
           break;
         case 'talk':
-          await this.applyPanelTalk(runtime, command);
+          await this.applyPanelTalk(port, command);
           break;
         case 'audio-settings':
           result = { ok: true, message: 'Saved for browser client' };
@@ -1141,50 +1465,49 @@ export class TalktomeBridgeOrchestrator {
     } catch (error) {
       result = { ok: false, reason: errorMessage(error) };
     }
-    await this.sendPanelResult(runtime, command, result);
+    await this.sendPanelResult(port, command, result);
   }
 
-  /** Panel talk keys drive the same PTT state as Companion `api-talk-command`. */
-  private async applyPanelTalk(
-    runtime: AccountRuntime,
-    command: BridgePanelCommandPayload,
-  ): Promise<void> {
+  private async applyPanelTalk(port: PortRuntime, command: BridgePanelCommandPayload): Promise<void> {
     const action = command.action;
     if (!action || !['press', 'release', 'lock', 'unlock', 'stop'].includes(action)) {
       throw new Error('Invalid talk action');
     }
-    if (action === 'press' || action === 'lock') {
-      this.assertTalkTarget(runtime, command.targetType, command.targetId);
-    }
-    const previousApiPressed = runtime.apiPressed;
-    const previousLocked = runtime.locked;
-    const nextApiPressed =
-      action === 'press' ? true : action === 'release' || action === 'stop' ? false : previousApiPressed;
-    const nextLocked =
-      action === 'lock' ? true : action === 'unlock' || action === 'stop' ? false : previousLocked;
-    const attemptedDesiredOn = this.desiredPtt(runtime, nextApiPressed, nextLocked);
-    runtime.apiPressed = nextApiPressed;
-    runtime.locked = nextLocked;
-    this.noteReply(runtime, action === 'press' || action === 'lock', command.targetType);
+    const previousTalk = new Map(port.talk);
+    const previousLocks = new Map(port.locks);
     try {
-      await this.applyDesiredPtt(runtime);
-    } catch (error) {
-      if (attemptedDesiredOn) {
-        runtime.apiPressed = previousApiPressed;
-        runtime.locked = previousLocked;
+      if (action === 'press') {
+        port.talk.set('panel', this.commandSelection(port, command.targetType, command.targetId));
+      } else if (action === 'lock') {
+        port.locks.set('panel', this.commandSelection(port, command.targetType, command.targetId));
+      } else if (action === 'release') {
+        port.talk.delete('panel');
+      } else if (action === 'unlock') {
+        port.locks.delete('panel');
+      } else {
+        // Stop ends every manual talk; the automatic trigger stays.
+        for (const source of [...port.talk.keys()]) {
+          if (source !== 'auto' && source !== 'vad') port.talk.delete(source);
+        }
+        port.locks.clear();
       }
+      await this.applyDesiredPtt(port);
+    } catch (error) {
+      port.talk = previousTalk;
+      port.locks = previousLocks;
+      await this.applyDesiredPttSafely(port);
       throw error;
     }
   }
 
   private async sendPanelResult(
-    runtime: AccountRuntime,
+    port: PortRuntime,
     command: Partial<BridgePanelCommandPayload>,
     result: { ok: boolean; reason?: string; message?: string },
   ): Promise<void> {
-    if (!runtime.sessionId || isFeedMapping(runtime.mapping)) return;
+    if (!port.sessionId || port.port.kind !== 'user') return;
     await settle(
-      this.options.api.sendCommandResult(runtime.sessionId, {
+      this.options.api.sendCommandResult(port.sessionId, {
         ...(command.commandId ? { commandId: command.commandId } : {}),
         ok: result.ok,
         ...(command.action ? { action: command.action } : {}),
@@ -1192,972 +1515,349 @@ export class TalktomeBridgeOrchestrator {
         ...(command.targetId === undefined ? {} : { targetId: command.targetId }),
         ...(result.reason ? { reason: result.reason } : {}),
         ...(result.message ? { message: result.message } : {}),
-        report: this.panelReport(runtime),
+        report: this.panelReport(port),
       }),
-      (error) => this.reportError(error, runtime.accountUri),
+      (error) => this.reportError(error, port.account.accountUri),
     );
   }
 
-  private panelReport(runtime: AccountRuntime): BridgePanelReport {
-    const target = this.talkTargets(runtime).map(({ type, id }) => ({ type, id }));
+  private panelReport(port: PortRuntime): BridgePanelReport {
+    const targets = this.talkTargets(port).map(({ type, id }) => ({ type, id }));
+    const locked = this.resolve(port, [...port.locks.values()]).map(({ type, id }) => ({ type, id }));
     return {
-      revision: runtime.panelSettings.revision,
-      storage: runtime.panelSettings.storage,
-      audioStates: [...runtime.targetAudioStates.values()].map(
-        ({ targetType, targetId, volume, muted }) => ({ targetType, targetId, volume, muted }),
-      ),
+      revision: port.panelSettings.revision,
+      storage: port.panelSettings.storage,
+      audioStates: [...port.targetAudioStates.values()].map(
+        ({ targetType, targetId, volume, muted }) => ({ targetType, targetId, volume, muted })),
       runtime: {
         devices: [],
         outputSupported: false,
-        talking: runtime.pttLive,
-        targets: runtime.pttLive ? target : [],
-        lockedTargets: runtime.locked ? target : [],
+        talking: port.pttLive,
+        targets: port.pttLive ? targets : [],
+        lockedTargets: locked,
       },
     };
   }
 
-  private portLevelsFor(mapping: TalktomeAccountMapping): BridgePortAudioLevels | undefined {
-    return this.portLevels.get(portKey(mapping));
+  /** Everyone the port talks to now: the union of all active sources. */
+  private talkTargets(port: PortRuntime): TalktomeTarget[] {
+    return this.resolve(port, [...port.talk.values(), ...port.locks.values()]);
   }
 
-  /** Stores the levels of every port; returns the keys whose levels changed. */
-  private rememberPortLevels(config: BridgeRuntimeConfig): Set<string> {
-    const changed = new Set<string>();
-    for (const port of config.ports) {
-      const key = port.kind === 'user' ? `user:${port.userId}` : `feed:${port.feedId}`;
-      const next = port.audioLevels;
-      if (JSON.stringify(this.portLevels.get(key)) === JSON.stringify(next)) continue;
-      changed.add(key);
-      if (next) this.portLevels.set(key, next);
-      else this.portLevels.delete(key);
-    }
-    return changed;
-  }
-
-  private async applyChangedPortLevels(config: BridgeRuntimeConfig): Promise<void> {
-    const changed = this.rememberPortLevels(config);
-    if (!changed.size) return;
-    for (const runtime of this.runtimes.values()) {
-      if (!changed.has(portKey(runtime.mapping)) || !runtime.contextOpen) continue;
-      await this.enqueue(runtime, async () => {
-        await this.applyTransmitGain(runtime);
-        await this.applyAllSourceGains(runtime);
-      });
-    }
-  }
-
-  /** Port input gain toward talktome; an older module keeps full level. */
-  private async applyTransmitGain(runtime: AccountRuntime): Promise<void> {
-    if (!runtime.contextOpen) return;
-    const gain = portLevelGain(this.portLevelsFor(runtime.mapping)?.input);
-    if (gain === (runtime.txGain ?? 1)) return;
-    try {
-      await this.options.module.setTransmitGain(runtime.mapping.key, gain);
-      runtime.txGain = gain;
-    } catch (error) {
-      this.reportError(error, runtime.accountUri);
-    }
-  }
-
-  private async applyAllSourceGains(runtime: AccountRuntime): Promise<void> {
-    for (const binding of runtime.consumers.values()) {
-      await this.applySourceGain(runtime, binding);
-    }
-  }
-
-  /**
-   * Sets one stream's playout gain. Failures are reported, not thrown: an
-   * older baresip module without `ms_src_gain` keeps playing at full level.
-   */
-  private async applySourceGain(
-    runtime: AccountRuntime,
-    binding: ConsumerBinding,
-  ): Promise<void> {
-    const userId = isFeedMapping(runtime.mapping) ? undefined : runtime.mapping.talktomeUserId;
-    if (userId === undefined) return;
-    const output = this.portLevelsFor(runtime.mapping)?.output;
-    const gain = Math.min(
-      100,
-      sourceGain(userId, binding.source, runtime.targetAudioStates, runtime.panelSettings) *
-        portLevelGain(output),
-    );
-    // The module starts every source at full level.
-    if (gain === (binding.gain ?? 1)) return;
-    try {
-      await this.options.module.setSourceGain(runtime.mapping.key, binding.producerId, gain);
-      binding.gain = gain;
-    } catch (error) {
-      this.reportError(error, runtime.accountUri);
-    }
-  }
-
-  private async applyDesiredPttSafely(runtime: AccountRuntime): Promise<void> {
-    try {
-      await this.applyDesiredPtt(runtime);
-    } catch (error) {
-      runtime.phase = 'degraded';
-      runtime.lastError = `PTT: ${errorMessage(error)}`;
-      this.reportError(error, runtime.accountUri);
-      this.emitStatus(runtime);
-    }
-  }
-
-  private async applyDesiredPtt(runtime: AccountRuntime): Promise<void> {
-    if (
-      isFeedMapping(runtime.mapping) ||
-      runtime.phase === 'stopping' ||
-      !runtime.sessionId ||
-      !runtime.producerId
-    ) {
-      return;
-    }
-    const desired = this.desiredPtt(runtime);
-    if (runtime.pttOffPending) {
-      await this.applyPttOff(runtime, false);
-      if (!desired) return;
-    }
-    if (desired === runtime.pttLive) {
-      const targets = this.talkTargets(runtime);
-      if (
-        desired &&
-        (runtime.reportedLock !== runtime.locked ||
-          runtime.reportedTargets !== targetsKey(targets)) &&
-        runtime.sessionId
-      ) {
-        await this.options.api.setTalkState(runtime.sessionId, {
-          talking: true,
-          targets,
-          lockActive: runtime.locked,
-        });
-        runtime.reportedLock = runtime.locked;
-        runtime.reportedTargets = targetsKey(targets);
-        this.emitStatus(runtime);
+  private resolve(port: PortRuntime, selections: TalkSelection[]): TalktomeTarget[] {
+    const targets: TalktomeTarget[] = [];
+    const add = (target: TalktomeTarget) => {
+      if (!targets.some((existing) => sameTalktomeTarget(existing, target))) targets.push({ ...target });
+    };
+    for (const selection of selections) {
+      if (selection.kind === 'group') serverTalkGroup(userTrigger(port.port)).forEach(add);
+      else if (selection.kind === 'reply') {
+        if (port.replyTarget) add(port.replyTarget);
+      } else {
+        selection.targets.filter((target) => this.allowedTarget(port, target)).forEach(add);
       }
-      return;
-    }
-
-    if (desired) {
-      try {
-        await this.options.module.setTransmitMuted(runtime.mapping.key, false);
-        const producerState = await this.options.api.resumeProducer(
-          runtime.sessionId,
-          runtime.producerId,
-        );
-        if (!producerState.ok || producerState.paused) {
-          throw new Error('Talktome server did not confirm producer resume');
-        }
-        const targets = this.talkTargets(runtime);
-        const talkState = await this.options.api.setTalkState(runtime.sessionId, {
-          talking: true,
-          targets,
-          lockActive: runtime.locked,
-        });
-        if (!talkState.ok || !talkState.talking) {
-          throw new Error('Talktome server did not confirm talk-state true');
-        }
-        runtime.pttLive = true;
-        runtime.pttOffPending = false;
-        runtime.reportedLock = runtime.locked;
-        runtime.reportedTargets = targetsKey(targets);
-      } catch (error) {
-        try {
-          await this.applyPttOff(runtime, false);
-        } catch (rollbackError) {
-          this.reportError(rollbackError, runtime.accountUri);
-        }
-        throw error;
-      }
-    } else {
-      await this.applyPttOff(runtime, runtime.locked);
-      return;
-    }
-    await this.updateLiveTally(runtime);
-    this.emitStatus(runtime);
-  }
-
-  private desiredPtt(
-    runtime: AccountRuntime,
-    apiPressed = runtime.apiPressed,
-    locked = runtime.locked,
-  ): boolean {
-    // Always on talks whenever the session is up; a release cannot close it.
-    if (runtime.mapping.ptt.mode === 'always-on') return true;
-    const sourcePressed =
-      runtime.mapping.ptt.mode === 'audio-level'
-        ? runtime.vadActive
-        : runtime.externalPressedCalls.size > 0;
-    return locked || apiPressed || sourcePressed;
-  }
-
-  /** Talk group, plus the last caller while a Reply is held. */
-  private talkTargets(runtime: AccountRuntime): TalktomeTarget[] {
-    const targets = talktomeTalkGroup(runtime.mapping);
-    const reply = runtime.replyActive ? runtime.replyTarget : undefined;
-    if (reply && !targets.some((target) => sameTalktomeTarget(target, reply))) {
-      targets.push({ ...reply });
     }
     return targets;
   }
 
-  /** An API or panel talk target must be in the talk group, or Reply. */
-  private assertTalkTarget(
-    runtime: AccountRuntime,
-    targetType: string | undefined,
-    targetId: number | undefined,
-  ): void {
-    if (targetType === 'reply') {
-      if (!runtime.replyTarget) throw new Error('No caller to reply to');
+  private async applyDesiredPttSafely(port: PortRuntime): Promise<void> {
+    try {
+      await this.applyDesiredPtt(port);
+    } catch (error) {
+      port.phase = 'degraded';
+      port.lastError = `PTT: ${errorMessage(error)}`;
+      this.reportError(error, port.account.accountUri);
+      this.emitStatus(port.account);
+    }
+  }
+
+  private async applyDesiredPtt(port: PortRuntime): Promise<void> {
+    if (port.port.kind !== 'user' || port.phase === 'stopping' || !port.sessionId || !port.producerId) return;
+    const targets = this.talkTargets(port);
+    const wanted = port.talk.size + port.locks.size > 0;
+    port.warning = wanted && !targets.length
+      ? 'No talk target: set one in talktome Admin or in the GPIO rule'
+      : undefined;
+    const desired = wanted && targets.length > 0;
+    const lockActive = port.locks.size > 0;
+    if (port.pttOffPending) {
+      await this.applyPttOff(port, false);
+      if (!desired) return;
+    }
+    if (desired === port.pttLive) {
+      if (desired && (port.reportedLock !== lockActive || port.reportedTargets !== targetsKey(targets))) {
+        await this.options.api.setTalkState(port.sessionId, { talking: true, targets, lockActive });
+        port.reportedLock = lockActive;
+        port.reportedTargets = targetsKey(targets);
+        this.emitStatus(port.account);
+      }
       return;
     }
-    const allowed = talktomeTalkGroup(runtime.mapping).some(
-      (target) => target.type === targetType && target.id === targetId,
-    );
-    if (!allowed) throw new Error('Requested talk target is not configured for this account');
-  }
-
-  private noteReply(runtime: AccountRuntime, activating: boolean, targetType?: string): void {
-    if (activating) runtime.replyActive = targetType === 'reply';
-    else if (!runtime.apiPressed && !runtime.locked) runtime.replyActive = false;
-  }
-
-  private async applyPttOff(
-    runtime: AccountRuntime,
-    lockActive: boolean,
-  ): Promise<void> {
-    if (isFeedMapping(runtime.mapping) || !runtime.sessionId || !runtime.producerId) return;
-    const sessionId = runtime.sessionId;
-    const producerId = runtime.producerId;
-    const [moduleMuteResult, talkStateResult, producerPauseResult] =
-      await Promise.allSettled([
-        this.options.module.setTransmitMuted(runtime.mapping.key, true),
-        this.options.api
-          .setTalkState(sessionId, {
-            talking: false,
-            targets: [],
-            lockActive,
-          })
-          .then((state) => {
-            if (!state.ok || state.talking) {
-              throw new Error('Talktome server did not confirm talk-state false');
-            }
-          }),
-        this.options.api.pauseProducer(sessionId, producerId).then((state) => {
-          if (!state.ok || !state.paused) {
-            throw new Error('Talktome server did not confirm producer pause');
-          }
-        }),
-      ]);
-    const sessionAbsent = [talkStateResult, producerPauseResult].some(
-      (result) =>
-        result.status === 'rejected' && isSessionAbsentError(result.reason),
-    );
-    const failures: unknown[] = [];
-    if (moduleMuteResult.status === 'rejected') {
-      failures.push(moduleMuteResult.reason);
-    }
-    if (!sessionAbsent) {
-      if (talkStateResult.status === 'rejected') {
-        failures.push(talkStateResult.reason);
-      }
-      if (producerPauseResult.status === 'rejected') {
-        failures.push(producerPauseResult.reason);
-      }
-    }
-    if (failures.length) {
-      runtime.pttLive = true;
-      runtime.pttOffPending = true;
-      if (runtime.phase !== 'stopping') runtime.phase = 'degraded';
-      const failure = combinedError('PTT safety gate failed', failures);
-      runtime.lastError = `PTT safety gate: ${errorMessage(failure)}`;
-      this.schedulePttSafetyRetry(runtime);
-      await this.updateLiveTally(runtime);
-      this.emitStatus(runtime);
-      throw failure;
-    }
-    this.clearPttSafetyRetry(runtime);
-    runtime.pttSafetyRetryDelayMs = INITIAL_PTT_SAFETY_RETRY_MS;
-    runtime.pttLive = false;
-    runtime.pttOffPending = false;
-    runtime.reportedLock = false;
-    runtime.reportedTargets = '';
-    await this.updateLiveTally(runtime);
-    this.emitStatus(runtime);
-  }
-
-  private schedulePttSafetyRetry(runtime: AccountRuntime): void {
-    if (
-      runtime.pttSafetyRetryTimer ||
-      !runtime.sessionId ||
-      !runtime.producerId
-    ) {
+    if (!desired) {
+      await this.applyPttOff(port, false);
       return;
     }
-    const generation = runtime.generation;
-    const sessionId = runtime.sessionId;
-    const producerId = runtime.producerId;
-    const delay = runtime.pttSafetyRetryDelayMs;
-    runtime.pttSafetyRetryDelayMs = Math.min(
-      MAX_PTT_SAFETY_RETRY_MS,
-      Math.max(INITIAL_PTT_SAFETY_RETRY_MS, delay * 2),
-    );
-    runtime.pttSafetyRetryTimer = setTimeout(() => {
-      runtime.pttSafetyRetryTimer = undefined;
-      if (
-        runtime.generation !== generation ||
-        runtime.sessionId !== sessionId ||
-        runtime.producerId !== producerId
-      ) {
-        return;
-      }
-      void this.enqueue(runtime, async () => {
-        if (
-          runtime.generation !== generation ||
-          runtime.sessionId !== sessionId ||
-          runtime.producerId !== producerId
-        ) {
-          return;
-        }
-        try {
-          await this.applyPttOff(runtime, false);
-          // Only a still-desired, independently accepted source may open PTT
-          // after the close-only safety retry has completed.
-          if (this.desiredPtt(runtime)) await this.applyDesiredPtt(runtime);
-        } catch (error) {
-          // applyPttOff records the error and schedules the next bounded retry.
-          this.reportError(error, runtime.accountUri);
-        }
-      });
-    }, delay);
-    runtime.pttSafetyRetryTimer.unref?.();
-  }
-
-  private clearPttSafetyRetry(runtime: AccountRuntime): void {
-    if (runtime.pttSafetyRetryTimer) clearTimeout(runtime.pttSafetyRetryTimer);
-    runtime.pttSafetyRetryTimer = undefined;
-  }
-
-  private async failClosedApiPtt(
-    runtime: AccountRuntime,
-    cause: unknown,
-  ): Promise<void> {
-    runtime.apiPressed = false;
-    runtime.locked = false;
-    runtime.phase = 'degraded';
-    runtime.lastError = `event transport lost: ${errorMessage(cause)}`;
+    const key = port.account.key;
     try {
-      await this.applyPttOff(runtime, false);
+      await this.options.module.setTransmitMuted(key, port.portId, false);
+      const producerState = await this.options.api.resumeProducer(port.sessionId, port.producerId);
+      if (!producerState.ok || producerState.paused) {
+        throw new Error('Talktome server did not confirm producer resume');
+      }
+      const talkState = await this.options.api.setTalkState(port.sessionId, { talking: true, targets, lockActive });
+      if (!talkState.ok || !talkState.talking) {
+        throw new Error('Talktome server did not confirm talk-state true');
+      }
+      port.pttLive = true;
+      port.pttOffPending = false;
+      port.reportedLock = lockActive;
+      port.reportedTargets = targetsKey(targets);
     } catch (error) {
-      runtime.lastError = `event transport lost; PTT safety retry pending: ${errorMessage(
-        error,
-      )}`;
-      this.reportError(error, runtime.accountUri);
-    }
-    this.emitStatus(runtime);
-  }
-
-  private async handleEventTransportLoss(
-    runtime: AccountRuntime,
-    cause: unknown,
-  ): Promise<void> {
-    if (await this.recoverAbsentSession(runtime, cause, 'event transport')) {
-      return;
-    }
-    if (!isFeedMapping(runtime.mapping)) {
-      await this.failClosedApiPtt(runtime, cause);
-      return;
-    }
-    runtime.phase = 'degraded';
-    runtime.lastError = `event transport lost: ${errorMessage(cause)}`;
-    this.emitStatus(runtime);
-  }
-
-  private startHeartbeat(runtime: AccountRuntime, generation: number): void {
-    if (runtime.heartbeatTimer) clearInterval(runtime.heartbeatTimer);
-    const sessionId = runtime.sessionId;
-    runtime.heartbeatTimer = setInterval(() => {
-      if (!this.isCurrentSession(runtime, generation, sessionId)) return;
-      void this.enqueue(runtime, async () => {
-        if (!this.isCurrentSession(runtime, generation, sessionId)) return;
-        await this.sendHeartbeat(runtime);
-      });
-    }, this.heartbeatIntervalMs);
-    runtime.heartbeatTimer.unref?.();
-  }
-
-  private async sendHeartbeat(runtime: AccountRuntime): Promise<void> {
-    if (!runtime.sessionId) return;
-    let moduleStats: JsonObject | null = null;
-    try {
-      moduleStats = await this.options.module.getStats(runtime.mapping.key);
-    } catch (error) {
-      this.reportError(error, runtime.accountUri);
-    }
-    const lifecycleEvents = runtime.lifecycleEvents.slice(-20);
-    try {
-      await this.options.api.heartbeat(runtime.sessionId, {
-        mediaDiagnostics: { module: moduleStats },
-        lifecycleEvents,
-      });
-      if (lifecycleEvents.length) {
-        runtime.lifecycleEvents.splice(
-          Math.max(0, runtime.lifecycleEvents.length - lifecycleEvents.length),
-          lifecycleEvents.length,
-        );
-      }
-      if (runtime.phase === 'degraded' && !runtime.pttOffPending) {
-        runtime.phase = 'connected';
-        runtime.lastError = undefined;
-        this.emitStatus(runtime);
-      }
-    } catch (error) {
-      if (await this.recoverAbsentSession(runtime, error, 'heartbeat')) {
-        return;
-      }
-      runtime.phase = 'degraded';
-      runtime.lastError = `heartbeat: ${errorMessage(error)}`;
-      this.reportError(error, runtime.accountUri);
-      this.emitStatus(runtime);
-    }
-  }
-
-  /**
-   * TalkToMe wiped the control session (container restart, TTL, etc.). Tear
-   * down local bridge state and recreate while the SIP call stays up — same
-   * recovery shape as `session-kicked`, without waiting for a call cycle.
-   */
-  private async recoverAbsentSession(
-    runtime: AccountRuntime,
-    cause: unknown,
-    source: string,
-  ): Promise<boolean> {
-    if (!isSessionAbsentError(cause)) return false;
-    if (
-      runtime.phase === 'stopping' ||
-      runtime.phase === 'starting' ||
-      runtime.phase === 'idle'
-    ) {
-      return true;
-    }
-    if (!runtime.sessionId && !runtime.contextOpen) {
-      if (runtime.calls.size > 0) this.scheduleSetupRetry(runtime);
-      return true;
-    }
-
-    runtime.lastError = `${source}: ${errorMessage(cause)}; recreating session`;
-    this.reportError(cause, runtime.accountUri);
-    if (await this.teardownRuntime(runtime, 'session-absent')) {
-      runtime.phase = runtime.calls.size > 0 ? 'failed' : 'idle';
-      this.emitStatus(runtime);
-      this.scheduleSetupRetry(runtime);
-    }
-    return true;
-  }
-
-  private async teardownRuntime(
-    runtime: AccountRuntime,
-    reason: string,
-  ): Promise<boolean> {
-    if (runtime.pendingTeardownReason && runtime.sessionId) {
-      runtime.phase = 'stopping';
-      this.scheduleSessionDeleteRetry(runtime);
-      this.emitStatus(runtime);
-      return false;
-    }
-    runtime.generation += 1;
-    const hadResources = Boolean(runtime.sessionId || runtime.contextOpen);
-    if (hadResources) runtime.phase = 'stopping';
-    this.emitStatus(runtime);
-    if (runtime.heartbeatTimer) clearInterval(runtime.heartbeatTimer);
-    if (runtime.vadTimer) clearTimeout(runtime.vadTimer);
-    this.clearSetupRetry(runtime);
-    this.clearPttSafetyRetry(runtime);
-    this.clearSessionDeleteRetry(runtime);
-    runtime.heartbeatTimer = undefined;
-    runtime.vadTimer = undefined;
-    runtime.subscriber?.stop(reason);
-    runtime.subscriber = undefined;
-    runtime.eventTransport = 'disconnected';
-
-    const sessionId = runtime.sessionId;
-    const producerId = runtime.producerId;
-    if (sessionId && producerId && !isFeedMapping(runtime.mapping)) {
-      try {
-        await this.applyPttOff(runtime, false);
-      } catch (error) {
-        // The safety gate owns its independent retry until deleteSession below
-        // confirms that this generation has ended.
-        this.reportError(error, runtime.accountUri);
-      }
-    }
-    for (const producer of [...runtime.consumers.keys()]) {
-      await this.removeConsumer(runtime, producer);
-    }
-    if (sessionId) {
-      try {
-        await this.deleteSessionOnce(sessionId, reason);
-      } catch (error) {
-        this.reportError(error, runtime.accountUri);
-        runtime.phase = 'stopping';
-        runtime.pendingTeardownReason = reason;
-        runtime.vadActive = false;
-        runtime.externalPressedCalls.clear();
-        runtime.apiPressed = false;
-        runtime.locked = false;
-        runtime.lastError = `session deletion failed; retry pending: ${errorMessage(
-          error,
-        )}`;
-        this.ensureTeardownCompletion(runtime);
-        this.scheduleSessionDeleteRetry(runtime);
-        this.emitStatus(runtime);
-        return false;
-      }
-    }
-    this.clearSessionDeleteRetry(runtime);
-    runtime.sessionDeleteRetryDelayMs = INITIAL_SESSION_DELETE_RETRY_MS;
-    this.clearPttSafetyRetry(runtime);
-    await this.closeContextAndReset(runtime);
-    return true;
-  }
-
-  private async deleteSessionOnce(
-    sessionId: string,
-    reason: string,
-  ): Promise<void> {
-    try {
-      const result = await this.options.api.deleteSession(sessionId, reason);
-      if (!result.ok) {
-        throw new Error('Talktome server did not confirm session deletion');
-      }
-    } catch (error) {
-      if (isSessionAbsentError(error)) return;
+      await this.applyPttOff(port, false).catch((rollback) =>
+        this.reportError(rollback, port.account.accountUri));
       throw error;
     }
+    await this.updateLiveTally(port);
+    this.emitStatus(port.account);
   }
 
-  private scheduleSessionDeleteRetry(runtime: AccountRuntime): void {
-    if (
-      runtime.sessionDeleteRetryTimer ||
-      !runtime.sessionId ||
-      !runtime.pendingTeardownReason
-    ) {
-      return;
+  /** Closes talk on every layer; a failed layer is retried until it confirms. */
+  private async applyPttOff(port: PortRuntime, lockActive: boolean): Promise<void> {
+    if (port.port.kind !== 'user' || !port.sessionId || !port.producerId) return;
+    const sessionId = port.sessionId;
+    const producerId = port.producerId;
+    const [mute, talkState, pause] = await Promise.allSettled([
+      port.laneOpen
+        ? this.options.module.setTransmitMuted(port.account.key, port.portId, true)
+        : Promise.resolve(),
+      this.options.api.setTalkState(sessionId, { talking: false, targets: [], lockActive }).then((state) => {
+        if (!state.ok || state.talking) throw new Error('Talktome server did not confirm talk-state false');
+      }),
+      this.options.api.pauseProducer(sessionId, producerId).then((state) => {
+        if (!state.ok || !state.paused) throw new Error('Talktome server did not confirm producer pause');
+      }),
+    ]);
+    const sessionAbsent = [talkState, pause].some(
+      (result) => result.status === 'rejected' && isSessionAbsentError(result.reason));
+    const failures: unknown[] = [];
+    if (mute.status === 'rejected') failures.push(mute.reason);
+    if (!sessionAbsent) {
+      if (talkState.status === 'rejected') failures.push(talkState.reason);
+      if (pause.status === 'rejected') failures.push(pause.reason);
     }
-    const generation = runtime.generation;
-    const sessionId = runtime.sessionId;
-    const reason = runtime.pendingTeardownReason;
-    const delay = runtime.sessionDeleteRetryDelayMs;
-    runtime.sessionDeleteRetryDelayMs = Math.min(
-      MAX_SESSION_DELETE_RETRY_MS,
-      Math.max(INITIAL_SESSION_DELETE_RETRY_MS, delay * 2),
-    );
-    runtime.sessionDeleteRetryTimer = setTimeout(() => {
-      runtime.sessionDeleteRetryTimer = undefined;
-      if (
-        runtime.generation !== generation ||
-        runtime.sessionId !== sessionId ||
-        runtime.pendingTeardownReason !== reason
-      ) {
-        return;
-      }
-      void this.enqueue(runtime, async () => {
-        if (
-          runtime.generation !== generation ||
-          runtime.sessionId !== sessionId ||
-          runtime.pendingTeardownReason !== reason
-        ) {
-          return;
-        }
+    if (failures.length) {
+      port.pttLive = true;
+      port.pttOffPending = true;
+      if (port.phase !== 'stopping') port.phase = 'degraded';
+      const failure = combinedError('PTT safety gate failed', failures);
+      port.lastError = errorMessage(failure);
+      this.schedulePttSafetyRetry(port);
+      await this.updateLiveTally(port);
+      this.emitStatus(port.account);
+      throw failure;
+    }
+    this.clearPttSafetyRetry(port);
+    port.pttSafetyRetryDelayMs = INITIAL_PTT_SAFETY_RETRY_MS;
+    port.pttLive = false;
+    port.pttOffPending = false;
+    port.reportedLock = false;
+    port.reportedTargets = '';
+    await this.updateLiveTally(port);
+    this.emitStatus(port.account);
+  }
+
+  private schedulePttSafetyRetry(port: PortRuntime): void {
+    if (port.pttSafetyRetryTimer || !port.sessionId) return;
+    const generation = port.generation;
+    const delay = port.pttSafetyRetryDelayMs;
+    port.pttSafetyRetryDelayMs = Math.min(MAX_PTT_SAFETY_RETRY_MS, delay * 2);
+    port.pttSafetyRetryTimer = setTimeout(() => {
+      port.pttSafetyRetryTimer = undefined;
+      if (port.generation !== generation) return;
+      void this.enqueuePort(port, async () => {
+        if (port.generation !== generation) return;
         try {
-          await this.deleteSessionOnce(sessionId, reason);
+          await this.applyPttOff(port, false);
+          await this.applyDesiredPtt(port);
         } catch (error) {
-          runtime.phase = 'stopping';
-          runtime.lastError = `session deletion failed; retry pending: ${errorMessage(
-            error,
-          )}`;
-          this.reportError(error, runtime.accountUri);
-          this.scheduleSessionDeleteRetry(runtime);
-          this.emitStatus(runtime);
-          return;
+          this.reportError(error, port.account.accountUri);
         }
-
-        this.clearSessionDeleteRetry(runtime);
-        runtime.sessionDeleteRetryDelayMs = INITIAL_SESSION_DELETE_RETRY_MS;
-        this.clearPttSafetyRetry(runtime);
-        await this.closeContextAndReset(runtime);
-        const mapping = this.options.mappings.getAccount(runtime.accountUri);
-        if (runtime.calls.size > 0 && mapping?.enabled && !this.disposed) {
-          runtime.mapping = mapping;
-          await this.startRuntime(runtime);
-          return;
-        }
-        runtime.phase = mapping?.enabled ? 'idle' : 'disabled';
-        runtime.lastError = undefined;
-        this.emitStatus(runtime);
       });
     }, delay);
-    runtime.sessionDeleteRetryTimer.unref?.();
+    port.pttSafetyRetryTimer.unref?.();
   }
 
-  private clearSessionDeleteRetry(runtime: AccountRuntime): void {
-    if (runtime.sessionDeleteRetryTimer) {
-      clearTimeout(runtime.sessionDeleteRetryTimer);
+  private clearPttSafetyRetry(port: PortRuntime): void {
+    if (port.pttSafetyRetryTimer) clearTimeout(port.pttSafetyRetryTimer);
+    port.pttSafetyRetryTimer = undefined;
+  }
+
+  // ---------------------------------------------------------------------
+  // Tally
+  // ---------------------------------------------------------------------
+
+  private async updateActiveTally(port: PortRuntime): Promise<void> {
+    const active = port.incomingTalkActive || port.moduleReceiveActive || port.receiveActiveProducers.size > 0;
+    if (active === port.activeTally) return;
+    port.activeTally = active;
+    await this.emitTally(port, 'active', active);
+  }
+
+  private async updateLiveTally(port: PortRuntime): Promise<void> {
+    if (port.pttLive === port.liveTally) return;
+    port.liveTally = port.pttLive;
+    await this.emitTally(port, 'live', port.liveTally);
+  }
+
+  private async emitTally(port: PortRuntime, signal: 'live' | 'active', active: boolean): Promise<void> {
+    const mapping = this.options.accounts.getAccount(port.account.accountUri);
+    for (const rule of mapping?.gpio.outputs ?? []) {
+      if (rule.port !== port.portId || rule.signal !== signal) continue;
+      try {
+        await this.options.callbacks?.onTally?.({
+          accountUri: port.account.accountUri,
+          callIds: [...port.account.calls],
+          portId: port.portId,
+          gpo: rule.gpo,
+          active,
+          signal,
+        });
+      } catch (error) {
+        this.reportError(error, port.account.accountUri);
+      }
     }
-    runtime.sessionDeleteRetryTimer = undefined;
   }
 
-  private async closeContextAndReset(runtime: AccountRuntime): Promise<void> {
-    if (runtime.contextOpen) {
-      await settle(
-        this.options.module.closeContext(runtime.mapping.key),
-        (error) => this.reportError(error, runtime.accountUri),
-      );
+  // ---------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------
+
+  private active(): boolean {
+    return this.initialized && !this.disposed;
+  }
+
+  private getOrCreateAccount(uri: string): AccountRuntime {
+    let account = this.accounts.get(uri);
+    if (!account) {
+      account = {
+        accountUri: uri,
+        key: this.options.accounts.getAccount(uri)?.key ?? '',
+        calls: new Set(),
+        contextOpen: false,
+        queue: Promise.resolve(),
+        ports: new Map(),
+        portIssues: new Map(),
+        retryDelayMs: INITIAL_RETRY_MS,
+        updatedAt: Date.now(),
+      };
+      this.accounts.set(uri, account);
     }
-
-    runtime.contextOpen = false;
-    runtime.txGain = undefined;
-    runtime.sessionId = undefined;
-    runtime.producerId = undefined;
-    runtime.consumers.clear();
-    runtime.receiveActiveProducers.clear();
-    runtime.vadActive = false;
-    runtime.externalPressedCalls.clear();
-    runtime.apiPressed = false;
-    runtime.locked = false;
-    runtime.replyActive = false;
-    runtime.pttLive = false;
-    runtime.pttOffPending = false;
-    runtime.pendingTeardownReason = undefined;
-    runtime.reportedLock = false;
-    runtime.reportedTargets = '';
-    runtime.incomingTalkActive = false;
-    runtime.moduleReceiveActive = false;
-    await this.updateActiveTally(runtime);
-    await this.updateLiveTally(runtime);
-    runtime.resolveTeardownCompletion?.();
-    runtime.teardownCompletion = undefined;
-    runtime.resolveTeardownCompletion = undefined;
+    return account;
   }
 
-  private ensureTeardownCompletion(runtime: AccountRuntime): void {
-    if (runtime.teardownCompletion) return;
-    runtime.teardownCompletion = new Promise<void>((resolve) => {
-      runtime.resolveTeardownCompletion = resolve;
+  private accountUriByKey(key: string): string | undefined {
+    for (const [uri, mapping] of this.options.accounts.getEnabledAccounts()) {
+      if (mapping.key === key) return normalizeAccountUri(uri);
+    }
+    return undefined;
+  }
+
+  private accountByKey(key: string): AccountRuntime | undefined {
+    for (const account of this.accounts.values()) {
+      if (account.contextKey === key || account.key === key) return account;
+    }
+    return undefined;
+  }
+
+  private portByLane(key: string, lane: string): PortRuntime | undefined {
+    return this.accountByKey(key)?.ports.get(lane);
+  }
+
+  private enqueueAccount<T>(account: AccountRuntime, operation: () => Promise<T>): Promise<T> {
+    const result = account.queue.then(operation, operation);
+    account.queue = result.then(() => undefined, (error) => {
+      account.lastError = errorMessage(error);
+      this.reportError(error, account.accountUri);
     });
-  }
-
-  private async updateActiveTally(runtime: AccountRuntime): Promise<void> {
-    if (isFeedMapping(runtime.mapping)) return;
-    const active =
-      runtime.incomingTalkActive ||
-      runtime.moduleReceiveActive ||
-      runtime.receiveActiveProducers.size > 0;
-    if (active === runtime.activeTally) return;
-    runtime.activeTally = active;
-    const gpo = runtime.mapping.tally.activeGpo;
-    if (gpo !== undefined) {
-      await this.emitTally({
-        accountUri: runtime.accountUri,
-        gpo,
-        active,
-        kind: 'conference-active',
-      });
-    }
-  }
-
-  private async updateLiveTally(runtime: AccountRuntime): Promise<void> {
-    if (isFeedMapping(runtime.mapping)) return;
-    if (runtime.pttLive === runtime.liveTally) return;
-    runtime.liveTally = runtime.pttLive;
-    const gpo = runtime.mapping.tally.liveGpo;
-    if (gpo !== undefined) {
-      await this.emitTally({
-        accountUri: runtime.accountUri,
-        gpo,
-        active: runtime.liveTally,
-        kind: 'producer-live',
-      });
-    }
-  }
-
-  private async emitTally(update: TalktomeTallyUpdate): Promise<void> {
-    try {
-      await this.options.callbacks?.onTally?.(update);
-    } catch (error) {
-      this.reportError(error, update.accountUri);
-    }
-  }
-
-  /**
-   * Point every user/feed endpoint on this bridge at the announced virtual SIP
-   * devices. Admin "Device missing" is raised for any assigned endpoint whose
-   * device IDs are absent from inventory — including endpoints not yet mapped
-   * in baresipui.
-   */
-  private async normalizeEndpointDevices(
-    config: Awaited<ReturnType<BridgeApi['getConfig']>>,
-  ): Promise<Awaited<ReturnType<BridgeApi['getConfig']>>> {
-    if (this.options.autoProvisionEndpoints === false) return config;
-    let current = config;
-    for (const port of config.ports) {
-      if (port.kind === 'user') {
-        if (usesVirtualBridgeDevices(port)) continue;
-        current = await this.options.api.putUserEndpoint(
-          this.options.bridgeId,
-          port.userId,
-          {
-            // Every PUT replaces the whole endpoint: pass the trigger through
-            // unchanged, including a talk group set in talktome Admin.
-            ...triggerUpdate(port.trigger.mode, serverTalkGroup(port.trigger)),
-            triggerThresholdDb: port.trigger.thresholdDb,
-            ...virtualBridgeDeviceSelection(),
-          },
-        );
-        continue;
-      }
-      if (usesVirtualBridgeInputDevice(port)) continue;
-      current = await this.options.api.putFeedEndpoint(
-        this.options.bridgeId,
-        port.feedId,
-        virtualBridgeInputDeviceSelection(),
-      );
-    }
-    return current;
-  }
-
-  private async ensureEndpoint(
-    config: Awaited<ReturnType<BridgeApi['getConfig']>>,
-    mapping: TalktomeAccountMapping,
-  ): Promise<Awaited<ReturnType<BridgeApi['getConfig']>>> {
-    if (isFeedMapping(mapping)) {
-      const existing = config.ports.find(
-        (port) => port.kind === 'feed' && port.feedId === mapping.talktomeFeedId,
-      );
-      if (existing && usesVirtualBridgeInputDevice(existing)) {
-        return config;
-      }
-      if (this.options.autoProvisionEndpoints === false && !existing) {
-        throw new Error(
-          `Talktome feed ${mapping.talktomeFeedId} is not assigned to bridge ${this.options.bridgeId}`,
-        );
-      }
-      if (this.options.autoProvisionEndpoints === false) {
-        return config;
-      }
-
-      const update: BridgeFeedEndpointUpdate = virtualBridgeInputDeviceSelection();
-      return this.options.api.putFeedEndpoint(
-        this.options.bridgeId,
-        mapping.talktomeFeedId,
-        update,
-      );
-    }
-
-    const existing = config.ports.find(
-      (port) => port.kind === 'user' && port.userId === mapping.talktomeUserId,
-    );
-    const triggerMatches =
-      existing?.kind === 'user' &&
-      existing.trigger.mode === mapping.ptt.mode &&
-      existing.trigger.thresholdDb === mapping.ptt.thresholdDb &&
-      sameTalkGroup(serverTalkGroup(existing.trigger), talktomeTalkGroup(mapping));
-    const devicesMatch =
-      existing?.kind === 'user' && usesVirtualBridgeDevices(existing);
-
-    if (triggerMatches && devicesMatch) {
-      return config;
-    }
-    if (this.options.autoProvisionEndpoints === false && !existing) {
-      throw new Error(
-        `Talktome user ${mapping.talktomeUserId} is not assigned to bridge ${this.options.bridgeId}`,
-      );
-    }
-    if (this.options.autoProvisionEndpoints === false) {
-      if (!triggerMatches) {
-        throw new Error(
-          `Talktome user ${mapping.talktomeUserId} endpoint trigger configuration does not match the account mapping`,
-        );
-      }
-      // Leave manually chosen devices alone when auto-provision is off.
-      return config;
-    }
-
-    const update: BridgeUserEndpointUpdate = {
-      ...triggerUpdate(mapping.ptt.mode, talktomeTalkGroup(mapping)),
-      triggerThresholdDb: mapping.ptt.thresholdDb,
-      ...virtualBridgeDeviceSelection(),
-    };
-    return this.options.api.putUserEndpoint(
-      this.options.bridgeId,
-      mapping.talktomeUserId,
-      update,
-    );
-  }
-
-  private assertTargetAllowed(
-    config: Awaited<ReturnType<BridgeApi['getConfig']>>,
-    mapping: TalktomeAccountMapping,
-  ): void {
-    if (isFeedMapping(mapping)) return;
-    const port = config.ports.find(
-      (candidate) =>
-        candidate.kind === 'user' && candidate.userId === mapping.talktomeUserId,
-    );
-    if (!port || port.kind !== 'user') {
-      throw new Error(`Talktome user ${mapping.talktomeUserId} is not a bridge endpoint`);
-    }
-    const missing = disallowedTalkTarget(port.triggerTargets, mapping);
-    if (missing) {
-      throw new Error(
-        `Target ${missing.type}:${missing.id} is not allowed for talktome user ${mapping.talktomeUserId}`,
-      );
-    }
-  }
-
-  private getOrCreateRuntime(
-    accountUri: string,
-    mapping: TalktomeAccountMapping,
-  ): AccountRuntime {
-    const existing = this.runtimes.get(accountUri);
-    if (existing) return existing;
-    const runtime: AccountRuntime = {
-      accountUri,
-      mapping,
-      calls: new Set(),
-      phase: mapping.enabled ? 'idle' : 'disabled',
-      queue: Promise.resolve(),
-      contextOpen: false,
-      consumers: new Map(),
-      eventTransport: 'disconnected',
-      setupRetryDelayMs: INITIAL_SETUP_RETRY_MS,
-      pttSafetyRetryDelayMs: INITIAL_PTT_SAFETY_RETRY_MS,
-      sessionDeleteRetryDelayMs: INITIAL_SESSION_DELETE_RETRY_MS,
-      generation: 0,
-      vadActive: false,
-      externalPressedCalls: new Set(),
-      apiPressed: false,
-      locked: false,
-      pttLive: false,
-      pttOffPending: false,
-      reportedLock: false,
-      reportedTargets: '',
-      incomingTalkActive: false,
-      moduleReceiveActive: false,
-      receiveActiveProducers: new Set(),
-      activeTally: false,
-      liveTally: false,
-      lifecycleEvents: [],
-      updatedAt: Date.now(),
-      panelSettings: emptyPanelSettings(),
-      targetAudioStates: new Map(),
-      replyActive: false,
-    };
-    this.runtimes.set(accountUri, runtime);
-    return runtime;
-  }
-
-  private scheduleSetupRetry(runtime: AccountRuntime): void {
-    if (
-      this.disposed ||
-      runtime.setupRetryTimer ||
-      runtime.calls.size === 0
-    ) {
-      return;
-    }
-    const mapping = this.options.mappings.getAccount(runtime.accountUri);
-    if (!mapping?.enabled) return;
-    runtime.mapping = mapping;
-    const generation = runtime.generation;
-    const delay = runtime.setupRetryDelayMs;
-    runtime.setupRetryDelayMs = Math.min(
-      MAX_SETUP_RETRY_MS,
-      Math.max(INITIAL_SETUP_RETRY_MS, delay * 2),
-    );
-    runtime.setupRetryTimer = setTimeout(() => {
-      if (
-        this.disposed ||
-        runtime.generation !== generation ||
-        runtime.calls.size === 0
-      ) {
-        return;
-      }
-      runtime.setupRetryTimer = undefined;
-      void this.enqueue(runtime, async () => {
-        if (
-          this.disposed ||
-          runtime.generation !== generation ||
-          runtime.calls.size === 0 ||
-          runtime.sessionId ||
-          runtime.contextOpen
-        ) {
-          return;
-        }
-        const current = this.options.mappings.getAccount(runtime.accountUri);
-        if (!current?.enabled) return;
-        runtime.mapping = current;
-        await this.startRuntime(runtime);
-      });
-    }, delay);
-    runtime.setupRetryTimer.unref?.();
-  }
-
-  private clearSetupRetry(runtime: AccountRuntime): void {
-    if (runtime.setupRetryTimer) clearTimeout(runtime.setupRetryTimer);
-    runtime.setupRetryTimer = undefined;
-  }
-
-  private isCurrentSession(
-    runtime: AccountRuntime,
-    generation: number,
-    sessionId: string | undefined,
-    subscriber?: BridgeEventSubscriber,
-  ): boolean {
-    return (
-      !this.disposed &&
-      runtime.generation === generation &&
-      runtime.sessionId === sessionId &&
-      (subscriber === undefined || runtime.subscriber === subscriber)
-    );
-  }
-
-  private enqueue<T>(runtime: AccountRuntime, operation: () => Promise<T>): Promise<T> {
-    const result = runtime.queue.then(operation, operation);
-    runtime.queue = result.then(
-      () => undefined,
-      (error) => {
-        runtime.lastError = errorMessage(error);
-        this.reportError(error, runtime.accountUri);
-      },
-    );
     return result;
   }
 
-  private emitStatus(runtime: AccountRuntime): void {
-    runtime.updatedAt = Date.now();
-    const status = this.snapshot(runtime);
+  private enqueuePort<T>(port: PortRuntime, operation: () => Promise<T>): Promise<T> {
+    const result = port.queue.then(operation, operation);
+    port.queue = result.then(() => undefined, (error) => {
+      port.lastError = errorMessage(error);
+      this.reportError(error, port.account.accountUri);
+    });
+    return result;
+  }
+
+  private emitStatus(account: AccountRuntime): void {
+    account.updatedAt = Date.now();
     try {
-      const result = this.options.callbacks?.onStatus?.(status);
-      void Promise.resolve(result).catch((error) =>
-        this.reportError(error, runtime.accountUri),
-      );
+      const result = this.options.callbacks?.onStatus?.(this.snapshot(account));
+      void Promise.resolve(result).catch((error) => this.reportError(error, account.accountUri));
     } catch (error) {
-      this.reportError(error, runtime.accountUri);
+      this.reportError(error, account.accountUri);
     }
   }
 
-  private snapshot(runtime: AccountRuntime): TalktomeBridgeStatus {
+  private snapshot(account: AccountRuntime): TalktomeBridgeStatus {
+    const mapping = this.options.accounts.getAccount(account.accountUri);
+    const ports: TalktomeBridgePortStatus[] = [...account.ports.values()].map((port) => ({
+      portId: port.portId,
+      kind: port.port.kind,
+      label: port.port.label,
+      phase: port.phase,
+      input: port.input,
+      output: port.output,
+      ...(port.port.kind === 'user' ? { mode: port.port.trigger.mode as TalktomePttMode } : {}),
+      targets: port.pttLive ? this.talkTargets(port) : serverTalkGroup(userTrigger(port.port)),
+      ...(port.sessionId ? { sessionId: port.sessionId } : {}),
+      consumerCount: port.consumers.size,
+      pttLive: port.pttLive,
+      pttLocked: port.locks.size > 0,
+      receiving: port.activeTally,
+      ...(port.inputLevelDb === undefined ? {} : { inputLevelDb: port.inputLevelDb }),
+      eventTransport: port.eventTransport,
+      ...(port.lastError || port.warning ? { lastError: port.lastError ?? port.warning } : {}),
+    }));
+    for (const [portId, issue] of account.portIssues) {
+      const port = this.config?.ports.find((candidate) => candidate.id === portId);
+      ports.push({
+        portId,
+        kind: port?.kind ?? 'user',
+        label: port?.label ?? portId,
+        phase: 'failed',
+        input: null,
+        output: null,
+        targets: [],
+        consumerCount: 0,
+        pttLive: false,
+        pttLocked: false,
+        receiving: false,
+        eventTransport: 'disconnected',
+        lastError: issue,
+      });
+    }
+    const phases = ports.map((port) => port.phase);
+    const phase: TalktomeBridgePhase = !mapping?.enabled
+      ? 'disabled'
+      : account.lastError && account.calls.size
+        ? 'degraded'
+        : (['failed', 'degraded', 'starting', 'stopping', 'connected'] as const).find((candidate) =>
+            phases.includes(candidate)) ?? 'idle';
     return {
-      accountUri: runtime.accountUri,
-      key: runtime.mapping.key,
-      phase: runtime.phase,
-      activeCallIds: [...runtime.calls],
-      ...(runtime.sessionId ? { sessionId: runtime.sessionId } : {}),
-      ...(runtime.producerId ? { producerId: runtime.producerId } : {}),
-      consumerCount: runtime.consumers.size,
-      pttLive: runtime.pttLive,
-      pttLocked: runtime.locked,
-      eventTransport: runtime.eventTransport,
-      ...(runtime.lastError ? { lastError: runtime.lastError } : {}),
-      updatedAt: runtime.updatedAt,
+      accountUri: account.accountUri,
+      key: account.key,
+      phase,
+      activeCallIds: [...account.calls],
+      ports,
+      consumerCount: ports.reduce((sum, port) => sum + port.consumerCount, 0),
+      pttLive: ports.some((port) => port.pttLive),
+      pttLocked: ports.some((port) => port.pttLocked),
+      eventTransport: ports.find((port) => port.eventTransport !== 'disconnected')?.eventTransport ?? 'disconnected',
+      ...(account.lastError ? { lastError: account.lastError } : {}),
+      updatedAt: account.updatedAt,
     };
   }
 
@@ -2168,68 +1868,79 @@ export class TalktomeBridgeOrchestrator {
       // Error observers must not affect SIP or bridge lifecycle.
     }
   }
+}
 
-  private requireInitialized(): void {
-    if (!this.initialized) {
-      throw new Error('Talktome bridge orchestrator must be initialized first');
-    }
-  }
+function userTrigger(port: BridgePort): BridgeTriggerConfig | undefined {
+  return port.kind === 'user' ? port.trigger : undefined;
 }
 
 /** Talk group stored on the server; older servers send only `target`. */
-function serverTalkGroup(trigger: BridgeTriggerConfig): TalktomeTarget[] {
+function serverTalkGroup(trigger: BridgeTriggerConfig | undefined): TalktomeTarget[] {
+  if (!trigger) return [];
   if (Array.isArray(trigger.targets)) return trigger.targets.map(({ type, id }) => ({ type, id }));
   return trigger.target ? [{ type: trigger.target.type, id: trigger.target.id }] : [];
 }
 
-/** Same members regardless of order, like talktome's `bridgeTalkTrigger.matches`. */
-function sameTalkGroup(first: TalktomeTarget[], second: TalktomeTarget[]): boolean {
-  return first.length === second.length &&
-    second.every((target) => first.some((candidate) => sameTalktomeTarget(candidate, target)));
+/** Channel or device kind changes need a new lane and session. */
+function laneChanged(
+  port: PortRuntime,
+  next: BridgePort,
+  input: [number, number] | null,
+  output: [number, number] | null,
+): boolean {
+  return port.port.kind !== next.kind ||
+    JSON.stringify(port.input) !== JSON.stringify(input) ||
+    JSON.stringify(port.output) !== JSON.stringify(output);
 }
 
-/** Trigger fields for an endpoint PUT; the legacy pair keeps older servers working. */
-function triggerUpdate(
-  mode: TalktomePttMode,
-  targets: TalktomeTarget[],
-): Pick<BridgeUserEndpointUpdate, 'triggerMode' | 'triggerTargets' | 'triggerTargetType' | 'triggerTargetId'> {
+function reportKey(port: BridgePort): string {
+  return port.kind === 'user' ? `user:${port.userId}` : `feed:${port.feedId}`;
+}
+
+function phaseLabel(phase: TalktomeBridgePhase): string {
+  switch (phase) {
+    case 'connected': return 'Connected';
+    case 'starting': return 'Starting';
+    case 'degraded': return 'Degraded';
+    case 'failed': return 'Error';
+    case 'stopping': return 'Stopping';
+    default: return 'Idle';
+  }
+}
+
+function numberField(value: unknown): number {
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : 0;
+}
+
+function clampDb(value: number | undefined): number {
+  return Number.isFinite(value) ? Math.max(-120, Math.min(40, value as number)) : -120;
+}
+
+/** The module's stats restricted to one lane and its sources. */
+function laneStats(stats: JsonObject, lane: string): JsonObject {
+  const lanes = Array.isArray(stats.lanes) ? stats.lanes : [];
+  const sources = Array.isArray(stats.sources) ? stats.sources : [];
+  const ofLane = (entry: unknown) =>
+    typeof entry === 'object' && entry !== null && (entry as JsonObject).lane === lane;
   return {
-    triggerMode: mode,
-    triggerTargets: targets,
-    triggerTargetType: targets[0]?.type ?? '',
-    triggerTargetId: targets[0]?.id ?? null,
+    ...stats,
+    lanes: lanes.filter(ofLane),
+    sources: sources.filter(ofLane),
   };
 }
 
-/** First talk group entry missing from the server's target catalog. */
-function disallowedTalkTarget(
-  catalog: TalktomeTarget[],
-  mapping: TalktomeAccountMapping,
-): TalktomeTarget | undefined {
-  return talktomeTalkGroup(mapping).find(
-    (target) => !catalog.some((allowed) => sameTalktomeTarget(allowed, target)),
-  );
-}
-
-function portKey(mapping: TalktomeAccountMapping): string {
-  return isFeedMapping(mapping) ? `feed:${mapping.talktomeFeedId}` : `user:${mapping.talktomeUserId}`;
-}
-
 function targetsKey(targets: TalktomeTarget[]): string {
-  return targets.map((target) => `${target.type}:${target.id}`).join(',');
+  return targets.map((target) => `${target.type}:${target.id}`).sort().join(',');
 }
 
 /** Reply destination of an `incoming-talk-state` entry, if the bridge may use it. */
-function replyTargetFromEntry(
-  entry: BridgeIncomingTalkEntry | null | undefined,
-): TalktomeTarget | undefined {
+function replyTargetFromEntry(entry: BridgeIncomingTalkEntry | null | undefined): TalktomeTarget | undefined {
   if (!entry || entry.canReply === false) return undefined;
   const type = entry.replyTargetType;
   const id = Number(entry.replyTargetId);
   // Bridge sessions talk to users and conferences; guests are browser-only.
-  if ((type !== 'user' && type !== 'conference') || !Number.isSafeInteger(id) || id < 1) {
-    return undefined;
-  }
+  if ((type !== 'user' && type !== 'conference') || !Number.isSafeInteger(id) || id < 1) return undefined;
   return { type, id };
 }
 
@@ -2241,13 +1952,10 @@ function producerFromPayload(payload: JsonObject): BridgeActiveProducer | undefi
   return {
     peerId,
     producerId,
-    appData:
-      typed.appData && typeof typed.appData === 'object' && !Array.isArray(typed.appData)
-        ? typed.appData
-        : {},
-    ...(typeof typed.retainOnly === 'boolean'
-      ? { retainOnly: typed.retainOnly }
-      : {}),
+    appData: typed.appData && typeof typed.appData === 'object' && !Array.isArray(typed.appData)
+      ? typed.appData
+      : {},
+    ...(typeof typed.retainOnly === 'boolean' ? { retainOnly: typed.retainOnly } : {}),
     ...(typed.speakerUserId === null || typeof typed.speakerUserId === 'number'
       ? { speakerUserId: typed.speakerUserId }
       : {}),
@@ -2258,27 +1966,6 @@ function producerFromPayload(payload: JsonObject): BridgeActiveProducer | undefi
       ? { speakerKind: typed.speakerKind }
       : {}),
   };
-}
-
-function mappingRequiresRestart(
-  previous: TalktomeAccountMapping,
-  next: TalktomeAccountMapping,
-): boolean {
-  return (
-    previous.key !== next.key ||
-    previous.endpointKind !== next.endpointKind ||
-    previous.talktomeUserId !== next.talktomeUserId ||
-    previous.talktomeFeedId !== next.talktomeFeedId ||
-    previous.target?.type !== next.target?.type ||
-    previous.target?.id !== next.target?.id ||
-    !sameTalkGroup(talktomeTalkGroup(previous), talktomeTalkGroup(next)) ||
-    previous.mixLocalCallers !== next.mixLocalCallers ||
-    previous.bitrateBps !== next.bitrateBps ||
-    previous.ptt.mode !== next.ptt.mode ||
-    previous.ptt.thresholdDb !== next.ptt.thresholdDb ||
-    previous.ptt.holdMs !== next.ptt.holdMs ||
-    previous.ptt.gpi !== next.ptt.gpi
-  );
 }
 
 function stringProperty(object: JsonObject, key: string): string | undefined {
@@ -2305,10 +1992,7 @@ function validateInterval(
   return result;
 }
 
-async function settle(
-  promise: Promise<unknown>,
-  onError: (error: unknown) => void,
-): Promise<void> {
+async function settle(promise: Promise<unknown>, onError: (error: unknown) => void): Promise<void> {
   try {
     await promise;
   } catch (error) {
@@ -2318,17 +2002,14 @@ async function settle(
 
 function combinedError(message: string, errors: unknown[]): Error {
   const detail = errors.map(errorMessage).join('; ');
-  const combined = new Error(detail ? `${message}: ${detail}` : message) as Error & {
-    errors: unknown[];
-  };
+  const combined = new Error(detail ? `${message}: ${detail}` : message) as Error & { errors: unknown[] };
   combined.errors = errors;
   return combined;
 }
 
 /**
- * mediasoup_bridge ctrl_tcp commands take a single IP token. Hostnames that
- * fail DNS inside the container previously surfaced as opaque
- * `invalid-tx-endpoint` from the C module.
+ * mediasoup_bridge ctrl_tcp commands take a single IP token, so hostnames
+ * from talktome's announced media address are resolved here first.
  */
 async function resolveMediaEndpointIp(ipOrHost: string): Promise<string> {
   if (typeof ipOrHost !== 'string' || !ipOrHost.trim()) {
@@ -2336,18 +2017,15 @@ async function resolveMediaEndpointIp(ipOrHost: string): Promise<string> {
   }
   const trimmed = ipOrHost.trim();
   if (isIP(trimmed)) return trimmed;
-  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-    const inner = trimmed.slice(1, -1);
-    if (isIP(inner)) return inner;
+  if (trimmed.startsWith('[') && trimmed.endsWith(']') && isIP(trimmed.slice(1, -1))) {
+    return trimmed.slice(1, -1);
   }
   try {
-    const resolved = await dnsLookup(trimmed);
-    return resolved.address;
+    return (await dnsLookup(trimmed)).address;
   } catch (error) {
     throw new Error(
       `Cannot resolve talktome media endpoint "${trimmed}": ${errorMessage(error)}. ` +
-        'Set the talktome server announced/public media address to a routable IP ' +
-        'reachable from this host.',
+        'Set the talktome server announced/public media address to a routable IP reachable from this host.',
     );
   }
 }
@@ -2356,23 +2034,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function statusOf(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const candidate = error as { status?: unknown; statusCode?: unknown; response?: { status?: unknown } };
+  const status = Number(candidate.status ?? candidate.statusCode ?? candidate.response?.status);
+  return Number.isFinite(status) ? status : undefined;
+}
+
 function isSessionAbsentError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  const candidate = error as {
-    status?: unknown;
-    statusCode?: unknown;
-    response?: { status?: unknown };
-    message?: unknown;
-  };
-  if (
-    [candidate.status, candidate.statusCode, candidate.response?.status].some(
-      (status) => status === 404 || status === '404',
-    )
-  ) {
-    return true;
-  }
-  return (
-    typeof candidate.message === 'string' &&
-    /session not found/i.test(candidate.message)
-  );
+  if (statusOf(error) === 404) return true;
+  return error instanceof Error && /session not found/i.test(error.message);
 }

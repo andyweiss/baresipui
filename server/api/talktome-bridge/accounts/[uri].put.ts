@@ -2,11 +2,9 @@ import type {
   TalktomeAccountMapping,
   TalktomeAccountMappingInput,
 } from '~/types';
-import { sameTalktomeTarget, talktomeTalkGroup } from '~/types';
 import { withAccountAudioTransaction } from '../../../services/accounts-file';
 import {
   getTalktomeBridgeConfigManager,
-  isFeedMapping,
   normalizeAccountUri,
   TalktomeConfigValidationError,
   validateTalktomeBridgeConfig,
@@ -76,6 +74,7 @@ export default defineEventHandler(async (event) => {
             try {
               const currentConfig = manager.getConfig();
               mapping = validateTalktomeBridgeConfig({
+                version: 2,
                 accounts: {
                   ...currentConfig.accounts,
                   [accountUri]: {
@@ -96,25 +95,6 @@ export default defineEventHandler(async (event) => {
               throw error;
             }
 
-            const server = getTalktomeBridgeRuntime()?.getPublicServerConfig();
-            if (!isFeedMapping(mapping)) {
-              const serverPort = server?.userPorts.find(
-                (port) => port.userId === mapping.talktomeUserId,
-              );
-              if (
-                serverPort &&
-                talktomeTalkGroup(mapping).some(
-                  (member) =>
-                    !serverPort.triggerTargets.some((target) => sameTalktomeTarget(target, member)),
-                )
-              ) {
-                throw createError({
-                  statusCode: 400,
-                  message: 'Target is not allowed for this talktome user endpoint',
-                });
-              }
-            }
-
             const nextSource = mapping.enabled
               ? `mediasoup,${mapping.key}`
               : previousAudioSource || environment.defaultAudioSource;
@@ -124,9 +104,11 @@ export default defineEventHandler(async (event) => {
             requiresRestart =
               account.audioSource !== nextSource ||
               account.audioPlayer !== nextPlayer;
+            // GPIO rules, label and mix apply live; a new key or exposure
+            // needs the account's calls ended.
             const mappingRestart =
               Boolean(currentMapping?.enabled || mapping.enabled) &&
-              mappingAffectsRuntime(currentMapping, mapping);
+              (currentMapping?.enabled !== mapping.enabled || currentMapping?.key !== mapping.key);
             assertNoActiveCallConflict(
               accountUri,
               requiresRestart || mappingRestart,
@@ -211,39 +193,9 @@ function assertNoActiveCallConflict(
     throw createError({
       statusCode: 409,
       message:
-        'Talktome mapping or audio devices cannot change while the account has active calls',
+        'Exposing an account or changing its key needs the account to have no active calls',
     });
   }
-}
-
-function mappingAffectsRuntime(
-  previous: TalktomeAccountMapping | undefined,
-  next: TalktomeAccountMapping,
-): boolean {
-  if (!previous) return next.enabled;
-  return (
-    previous.enabled !== next.enabled ||
-    previous.key !== next.key ||
-    previous.endpointKind !== next.endpointKind ||
-    previous.talktomeUserId !== next.talktomeUserId ||
-    previous.talktomeFeedId !== next.talktomeFeedId ||
-    previous.target?.type !== next.target?.type ||
-    previous.target?.id !== next.target?.id ||
-    talkGroupKey(previous) !== talkGroupKey(next) ||
-    previous.ptt.mode !== next.ptt.mode ||
-    previous.ptt.thresholdDb !== next.ptt.thresholdDb ||
-    previous.ptt.holdMs !== next.ptt.holdMs ||
-    previous.ptt.gpi !== next.ptt.gpi ||
-    previous.mixLocalCallers !== next.mixLocalCallers ||
-    previous.bitrateBps !== next.bitrateBps
-  );
-}
-
-function talkGroupKey(mapping: TalktomeAccountMapping): string {
-  return talktomeTalkGroup(mapping)
-    .map(target => `${target.type}:${target.id}`)
-    .sort()
-    .join(',');
 }
 
 function capturePreviousDevice(value: string, fallback: string): string {

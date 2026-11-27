@@ -9,7 +9,6 @@ export interface TalktomeBridgeRuntimeEnvironment {
   configPath: string;
   bridgeName: string;
   authMode: string;
-  autoProvisionEndpoints: boolean;
   commandTimeoutMs: number;
   defaultAudioSource: string;
   defaultAudioPlayer: string;
@@ -45,8 +44,6 @@ export function readTalktomeBridgeEnvironment(): TalktomeBridgeRuntimeEnvironmen
     configPath: value('TALKTOME_BRIDGE_CONFIG_PATH') || DEFAULT_CONFIG_PATH,
     bridgeName: value('TALKTOME_BRIDGE_NAME') || 'baresipui',
     authMode: value('TALKTOME_BRIDGE_AUTH_MODE') || 'bearer',
-    autoProvisionEndpoints:
-      process.env.TALKTOME_BRIDGE_AUTO_PROVISION !== 'false',
     commandTimeoutMs: enabled
       ? integerValue('TALKTOME_BRIDGE_COMMAND_TIMEOUT_MS', 5_000)
       : 5_000,

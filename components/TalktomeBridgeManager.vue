@@ -6,738 +6,273 @@
   >
     <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
       <div>
-        <h3 id="talktome-bridge-heading" class="text-lg font-semibold text-white">
-          TalkToMe Bridge
-        </h3>
+        <h3 id="talktome-bridge-heading" class="text-lg font-semibold text-white">TalkToMe Bridge</h3>
         <p class="mt-1 text-sm text-gray-400">
-          Route configured SIP accounts to TalkToMe users, conferences, or feeds.
+          Expose SIP accounts to TalkToMe and map external triggers to GPIOs.
         </p>
       </div>
       <button
         type="button"
         :disabled="loading"
         class="inline-flex items-center justify-center rounded bg-gray-700 px-3 py-2 text-sm font-medium text-gray-200 transition hover:bg-gray-600 disabled:cursor-not-allowed disabled:opacity-50"
-        aria-label="Refresh TalkToMe bridge configuration and status"
         @click="loadConfig"
       >
-        <svg
-          class="mr-2 h-4 w-4"
-          :class="{ 'animate-spin': loading }"
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-          aria-hidden="true"
-        >
+        <svg class="mr-2 h-4 w-4" :class="{ 'animate-spin': loading }" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v6h6M20 20v-6h-6M5.1 15a7 7 0 0011.8 2M18.9 9A7 7 0 007.1 7" />
         </svg>
         {{ loading ? 'Refreshing…' : 'Refresh' }}
       </button>
     </div>
 
-    <div
-      v-if="featureEnabled === true"
-      class="grid grid-cols-1 gap-3 sm:grid-cols-3"
-      aria-live="polite"
-    >
+    <div v-if="featureEnabled === true" class="grid grid-cols-1 gap-3 sm:grid-cols-3" aria-live="polite">
       <div class="rounded-lg border border-gray-700 bg-gray-800/70 p-4">
         <p class="text-xs font-medium uppercase tracking-wide text-gray-500">Phase</p>
         <div class="mt-2 flex items-center gap-2">
           <span class="h-2.5 w-2.5 rounded-full" :class="phaseDotClass(currentGlobalStatus?.phase)" />
-          <span class="text-sm font-semibold text-white">
-            {{ formatPhase(currentGlobalStatus?.phase) }}
-          </span>
+          <span class="text-sm font-semibold text-white">{{ formatPhase(currentGlobalStatus?.phase) }}</span>
         </div>
+        <p v-if="currentGlobalStatus?.bridgeId" class="mt-1 truncate text-xs text-gray-500" :title="currentGlobalStatus.bridgeId">
+          {{ currentGlobalStatus.bridgeId }}
+        </p>
       </div>
       <div class="rounded-lg border border-gray-700 bg-gray-800/70 p-4">
         <p class="text-xs font-medium uppercase tracking-wide text-gray-500">Baresip</p>
-        <p
-          class="mt-2 text-sm font-semibold"
-          :class="currentGlobalStatus?.baresipConnected ? 'text-green-400' : 'text-red-400'"
-        >
+        <p class="mt-2 text-sm font-semibold" :class="currentGlobalStatus?.baresipConnected ? 'text-green-400' : 'text-red-400'">
           {{ currentGlobalStatus?.baresipConnected ? 'Reachable' : 'Unavailable' }}
         </p>
       </div>
       <div class="rounded-lg border border-gray-700 bg-gray-800/70 p-4">
         <p class="text-xs font-medium uppercase tracking-wide text-gray-500">TalkToMe server</p>
-        <p
-          class="mt-2 text-sm font-semibold"
-          :class="currentGlobalStatus?.serverReachable ? 'text-green-400' : 'text-red-400'"
-        >
+        <p class="mt-2 text-sm font-semibold" :class="currentGlobalStatus?.serverReachable ? 'text-green-400' : 'text-red-400'">
           {{ currentGlobalStatus?.serverReachable ? 'Reachable' : 'Unavailable' }}
         </p>
-        <p
-          v-if="currentGlobalStatus?.serverVersion || currentGlobalStatus?.testedVersion"
-          class="mt-1 text-xs text-gray-400"
-        >
-          <span v-if="currentGlobalStatus?.serverVersion">
-            v{{ currentGlobalStatus.serverVersion }}
-          </span>
+        <p v-if="currentGlobalStatus?.serverVersion || currentGlobalStatus?.testedVersion" class="mt-1 text-xs text-gray-400">
+          <span v-if="currentGlobalStatus?.serverVersion">v{{ currentGlobalStatus.serverVersion }}</span>
           <span v-if="currentGlobalStatus?.testedVersion">
-            <span v-if="currentGlobalStatus?.serverVersion"> · </span>
-            tested {{ currentGlobalStatus.testedVersion }}
+            <span v-if="currentGlobalStatus?.serverVersion"> · </span>tested {{ currentGlobalStatus.testedVersion }}
           </span>
         </p>
       </div>
     </div>
 
-    <div
-      v-if="fetchError"
-      role="alert"
-      class="rounded-lg border border-red-700 bg-red-900/30 px-4 py-3 text-sm text-red-200"
-    >
+    <div v-if="fetchError" role="alert" class="rounded-lg border border-red-700 bg-red-900/30 px-4 py-3 text-sm text-red-200">
       <p class="font-medium">Could not load the TalkToMe bridge.</p>
       <p class="mt-1 break-words">{{ fetchError }}</p>
     </div>
-
-    <div
-      v-if="currentGlobalStatus?.lastError"
-      role="alert"
-      class="rounded-lg border border-red-700 bg-red-900/30 px-4 py-3 text-sm text-red-200"
-    >
+    <div v-if="currentGlobalStatus?.lastError" role="alert" class="rounded-lg border border-red-700 bg-red-900/30 px-4 py-3 text-sm text-red-200">
       <p class="font-medium">Bridge error</p>
       <p class="mt-1 break-words">{{ currentGlobalStatus.lastError }}</p>
     </div>
+    <div v-if="currentGlobalStatus?.serverNewerThanTested" role="alert" class="rounded-lg border border-amber-700/70 bg-amber-900/30 px-4 py-3 text-sm text-amber-100">
+      TalkToMe reports {{ currentGlobalStatus.serverVersion }}; this bridge was tested against {{ currentGlobalStatus.testedVersion }}.
+    </div>
+    <div v-if="actionError" role="alert" class="rounded-lg border border-red-700 bg-red-900/30 px-4 py-3 text-sm text-red-200">{{ actionError }}</div>
+    <div v-if="actionMessage" role="status" class="rounded-lg border border-green-700 bg-green-900/30 px-4 py-3 text-sm text-green-200">{{ actionMessage }}</div>
 
-    <div
-      v-if="currentGlobalStatus?.serverNewerThanTested"
-      role="alert"
-      class="rounded-lg border border-amber-700/70 bg-amber-900/30 px-4 py-3 text-sm text-amber-100"
-    >
-      <p class="font-medium">TalkToMe server is newer than this build was tested against</p>
-      <p class="mt-1 break-words">
-        Server reports
-        {{ currentGlobalStatus.serverVersion || 'an unknown version' }};
-        this bridge was tested against
-        {{ currentGlobalStatus.testedVersion || 'an unknown version' }}.
-        Bridge Plain-RTP may still work, but behavior can differ until we re-verify.
+    <div v-if="featureEnabled === true" class="rounded-lg border border-blue-800/70 bg-blue-950/40 px-4 py-3 text-sm text-blue-100">
+      <p class="font-medium">Routing is configured in TalkToMe Admin.</p>
+      <p class="mt-1 text-blue-200/80">
+        Each exposed SIP account appears as an input and an output device with channel 1 and 2. In
+        TalkToMe Admin → Users / Feeds → Bridge, pick this bridge, the SIP device and Ch 1, Ch 2 or
+        Ch 1/2 for each user or feed, plus its talk mode, targets and levels. Two users on Ch 1 and
+        Ch 2 split a stereo SIP call into two conferences.
       </p>
     </div>
 
-    <div
-      v-if="featureEnabled === true"
-      class="flex items-start gap-3 rounded-lg border border-yellow-700/70 bg-yellow-900/30 px-4 py-3 text-sm text-yellow-200"
-    >
-      <svg class="mt-0.5 h-5 w-5 shrink-0" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
-        <path fill-rule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clip-rule="evenodd" />
-      </svg>
-      <p>
-        Audio device changes made while enabling, disabling, or removing a mapping
-        require a baresip restart before they fully take effect.
-      </p>
-    </div>
+    <div v-if="featureEnabled === true" class="space-y-4">
+      <p v-if="!configuredAccounts.length" class="text-sm text-gray-400">No SIP accounts configured.</p>
 
-    <div
-      v-if="actionError"
-      role="alert"
-      class="rounded-lg border border-red-700 bg-red-900/30 px-4 py-3 text-sm text-red-200"
-    >
-      {{ actionError }}
-    </div>
-    <div
-      v-if="actionMessage"
-      role="status"
-      class="rounded-lg border border-green-700 bg-green-900/30 px-4 py-3 text-sm text-green-200"
-    >
-      {{ actionMessage }}
-    </div>
-
-    <div v-if="featureEnabled === true" class="space-y-3">
-      <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h4 class="font-medium text-white">SIP account mappings</h4>
-          <p class="text-sm text-gray-400">
-            {{ mappingEntries.length }} {{ mappingEntries.length === 1 ? 'mapping' : 'mappings' }}
-          </p>
-        </div>
-        <button
-          type="button"
-          :disabled="availableAccounts.length === 0 || loading"
-          class="rounded bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
-          :title="availableAccounts.length === 0 ? 'Every configured SIP account already has a mapping' : undefined"
-          @click="openAdd"
-        >
-          Add mapping
-        </button>
-      </div>
-
-      <p
-        v-if="configuredAccounts.length === 0"
-        class="rounded-lg border border-gray-700 bg-gray-800/70 px-4 py-5 text-center text-sm text-gray-400"
+      <article
+        v-for="account in configuredAccounts"
+        :key="account.uri"
+        class="rounded-lg border border-gray-700 bg-gray-800/60"
       >
-        No configured SIP accounts are available.
-      </p>
-      <p
-        v-else-if="mappingEntries.length === 0"
-        class="rounded-lg border border-gray-700 bg-gray-800/70 px-4 py-5 text-center text-sm text-gray-400"
-      >
-        No TalkToMe mappings configured.
-      </p>
-
-      <div v-else class="grid grid-cols-1 gap-4 xl:grid-cols-2">
-        <article
-          v-for="entry in mappingEntries"
-          :key="entry.accountUri"
-          class="rounded-lg border border-gray-700 bg-gray-800/70 p-4"
-          :class="{ 'opacity-70': !entry.mapping.enabled }"
-        >
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-            <div class="min-w-0">
-              <div class="flex flex-wrap items-center gap-2">
-                <h5 class="truncate font-medium text-white">
-                  {{ accountName(entry.accountUri) }}
-                </h5>
-                <span
-                  class="rounded-full px-2 py-0.5 text-xs font-medium"
-                  :class="phaseBadgeClass(runtimeStatusFor(entry.accountUri)?.phase)"
-                >
-                  {{ formatPhase(runtimeStatusFor(entry.accountUri)?.phase) }}
-                </span>
-              </div>
-              <p class="mt-1 break-all font-mono text-xs text-gray-400">
-                {{ entry.accountUri }}
-              </p>
+        <header class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <span class="h-2.5 w-2.5 shrink-0 rounded-full" :class="phaseDotClass(statusFor(account.uri)?.phase)" />
+              <h4 class="truncate text-sm font-semibold text-white">{{ account.displayName || account.uri }}</h4>
             </div>
-            <div class="flex shrink-0 items-center gap-2">
-              <span class="text-xs text-gray-400">
-                {{ entry.mapping.enabled ? 'Enabled' : 'Disabled' }}
-              </span>
-              <button
-                type="button"
-                role="switch"
-                :aria-checked="entry.mapping.enabled"
-                :aria-label="`${entry.mapping.enabled ? 'Disable' : 'Enable'} TalkToMe mapping for ${entry.accountUri}`"
-                :disabled="busyAccount === entry.accountUri"
-                class="relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 focus:ring-offset-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
-                :class="entry.mapping.enabled ? 'bg-green-600' : 'bg-gray-600'"
-                @click="toggleMapping(entry.accountUri, entry.mapping)"
-              >
-                <span
-                  class="inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform"
-                  :class="entry.mapping.enabled ? 'translate-x-6' : 'translate-x-1'"
-                />
-              </button>
-            </div>
-          </div>
-
-          <dl class="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
-            <div>
-              <dt class="text-xs uppercase tracking-wide text-gray-500">Endpoint</dt>
-              <dd class="mt-1 text-gray-200">{{ endpointLabel(entry.mapping) }}</dd>
-            </div>
-            <div v-if="!isFeedMapping(entry.mapping)">
-              <dt class="text-xs uppercase tracking-wide text-gray-500">Target</dt>
-              <dd class="mt-1 text-gray-200">{{ talktomeTalkGroup(entry.mapping).map(targetLabel).join(', ') }}</dd>
-            </div>
-            <div>
-              <dt class="text-xs uppercase tracking-wide text-gray-500">Context key</dt>
-              <dd class="mt-1 break-all font-mono text-xs text-gray-200">{{ entry.mapping.key }}</dd>
-            </div>
-            <div>
-              <dt class="text-xs uppercase tracking-wide text-gray-500">{{ isFeedMapping(entry.mapping) ? 'Feed mode' : 'PTT' }}</dt>
-              <dd class="mt-1 text-gray-200">
-                <template v-if="isFeedMapping(entry.mapping)">
-                  Send-only, streams while the SIP call is up
-                </template>
-                <template v-else>
-                  {{ pttLabel(entry.mapping) }}
-                  · {{ entry.mapping.ptt.holdMs }} ms
-                </template>
-              </dd>
-            </div>
-          </dl>
-
-          <div class="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4" aria-live="polite">
-            <div class="rounded bg-gray-900/60 px-3 py-2">
-              <p class="text-xs text-gray-500">Consumers</p>
-              <p class="mt-0.5 text-sm font-medium text-white">
-                {{ runtimeStatusFor(entry.accountUri)?.consumerCount ?? 0 }}
-              </p>
-            </div>
-            <div class="rounded bg-gray-900/60 px-3 py-2">
-              <p class="text-xs text-gray-500">{{ isFeedMapping(entry.mapping) ? 'TX stream' : 'PTT / Live' }}</p>
-              <p
-                class="mt-0.5 text-sm font-medium"
-                :class="runtimeStatusFor(entry.accountUri)?.pttLive ? 'text-green-400' : 'text-gray-300'"
-              >
-                {{ runtimeStatusFor(entry.accountUri)?.pttLive ? (isFeedMapping(entry.mapping) ? 'Streaming' : 'Live') : 'Idle' }}
-              </p>
-            </div>
-            <div v-if="!isFeedMapping(entry.mapping)" class="rounded bg-gray-900/60 px-3 py-2">
-              <p class="text-xs text-gray-500">PTT lock</p>
-              <p
-                class="mt-0.5 text-sm font-medium"
-                :class="runtimeStatusFor(entry.accountUri)?.pttLocked ? 'text-yellow-300' : 'text-gray-300'"
-              >
-                {{ runtimeStatusFor(entry.accountUri)?.pttLocked ? 'Locked' : 'Open' }}
-              </p>
-            </div>
-            <div class="rounded bg-gray-900/60 px-3 py-2">
-              <p class="text-xs text-gray-500">Events</p>
-              <p class="mt-0.5 text-sm font-medium text-gray-200">
-                {{ eventTransportLabel(runtimeStatusFor(entry.accountUri)?.eventTransport) }}
-              </p>
-            </div>
-          </div>
-
-          <div
-            v-if="runtimeStatusFor(entry.accountUri)?.lastError"
-            role="alert"
-            class="mt-3 rounded border border-red-800 bg-red-900/20 px-3 py-2 text-xs text-red-200"
-          >
-            {{ runtimeStatusFor(entry.accountUri)?.lastError }}
-          </div>
-
-          <div class="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-gray-700 pt-3">
-            <p class="text-xs text-gray-500">
-              {{ runtimeStatusFor(entry.accountUri) ? `${runtimeStatusFor(entry.accountUri)?.activeCallIds.length ?? 0} active calls` : 'Runtime status unavailable' }}
+            <p class="mt-0.5 truncate text-xs text-gray-400">{{ account.uri }}</p>
+            <p v-if="mappingFor(account.uri)?.enabled" class="mt-0.5 text-xs text-gray-400">
+              {{ formatPhase(statusFor(account.uri)?.phase) }}
+              · {{ statusFor(account.uri)?.activeCallIds.length ?? 0 }} call(s)
             </p>
-            <div v-if="removeTarget === entry.accountUri" class="flex items-center gap-2">
-              <span class="text-xs text-red-300">Remove mapping?</span>
-              <button
-                type="button"
-                class="rounded px-2 py-1 text-xs text-gray-300 transition hover:bg-gray-700"
-                @click="removeTarget = null"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                :disabled="busyAccount === entry.accountUri"
-                class="rounded bg-red-600 px-2 py-1 text-xs font-medium text-white transition hover:bg-red-700 disabled:opacity-50"
-                @click="removeMapping(entry.accountUri)"
-              >
-                Remove
-              </button>
-            </div>
-            <div v-else class="flex items-center gap-2">
-              <button
-                type="button"
-                class="rounded px-3 py-1.5 text-xs font-medium text-blue-300 transition hover:bg-blue-900/30"
-                @click="openEdit(entry.accountUri, entry.mapping)"
-              >
-                Edit
-              </button>
-              <button
-                type="button"
-                class="rounded px-3 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-900/30"
-                @click="removeTarget = entry.accountUri"
-              >
-                Remove
-              </button>
+          </div>
+          <label class="inline-flex cursor-pointer items-center gap-2 text-sm text-gray-200">
+            <input
+              type="checkbox"
+              class="h-4 w-4 rounded border-gray-600 bg-gray-700 text-blue-500"
+              :checked="Boolean(mappingFor(account.uri)?.enabled)"
+              :disabled="busyAccount === account.uri"
+              @change="toggleExposure(account.uri, ($event.target as HTMLInputElement).checked)"
+            >
+            Expose to TalkToMe
+          </label>
+        </header>
+
+        <div v-if="mappingFor(account.uri)?.enabled && drafts[account.uri]" class="space-y-4 border-t border-gray-700 p-4">
+          <!-- Ports assigned in TalkToMe -->
+          <div>
+            <h5 class="text-xs font-semibold uppercase tracking-wide text-gray-400">TalkToMe ports on this account</h5>
+            <p v-if="!portsFor(account.uri).length" class="mt-2 text-sm text-gray-400">
+              No user or feed uses “{{ mappingFor(account.uri)?.label }}” yet. Assign one in TalkToMe Admin.
+            </p>
+            <div v-else class="mt-2 overflow-x-auto">
+              <table class="min-w-full text-left text-sm">
+                <thead class="text-xs uppercase text-gray-500">
+                  <tr>
+                    <th class="py-1 pr-4 font-medium">Port</th>
+                    <th class="py-1 pr-4 font-medium">SIP → TTM</th>
+                    <th class="py-1 pr-4 font-medium">TTM → SIP</th>
+                    <th class="py-1 pr-4 font-medium">Trigger</th>
+                    <th class="py-1 pr-4 font-medium">State</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-700/70">
+                  <tr v-for="port in portsFor(account.uri)" :key="port.id" class="align-top">
+                    <td class="py-2 pr-4">
+                      <span class="font-medium text-white">{{ port.label }}</span>
+                      <span class="ml-1 text-xs text-gray-500">{{ port.kind === 'feed' ? 'feed' : 'user' }}</span>
+                    </td>
+                    <td class="py-2 pr-4 text-gray-300">{{ channelLabel(port.input) }}</td>
+                    <td class="py-2 pr-4 text-gray-300">{{ port.kind === 'feed' ? '—' : channelLabel(port.output) }}</td>
+                    <td class="py-2 pr-4 text-gray-300">
+                      <template v-if="port.trigger">
+                        {{ modeLabel(port.trigger.mode) }}
+                        <span v-if="port.trigger.mode === 'audio-level'" class="text-xs text-gray-500">({{ port.trigger.thresholdDb }} dB)</span>
+                        <div v-if="port.trigger.targets.length" class="text-xs text-gray-400">→ {{ targetNames(port, port.trigger.targets) }}</div>
+                        <div v-else-if="port.trigger.mode === 'external'" class="text-xs text-gray-500">targets from Companion or GPIO rules</div>
+                      </template>
+                      <template v-else>Streams while called</template>
+                      <div v-if="port.testToneHz" class="text-xs text-amber-300">Test tone {{ port.testToneHz }} Hz</div>
+                    </td>
+                    <td class="py-2 pr-4">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="rounded px-1.5 py-0.5 text-xs" :class="phaseBadgeClass(portStatus(account.uri, port.id)?.phase)">
+                          {{ formatPhase(portStatus(account.uri, port.id)?.phase ?? 'idle') }}
+                        </span>
+                        <span v-if="portStatus(account.uri, port.id)?.pttLive" class="rounded bg-red-600 px-1.5 py-0.5 text-xs font-semibold text-white">
+                          {{ port.kind === 'feed' ? 'Streaming' : portStatus(account.uri, port.id)?.pttLocked ? 'Live · locked' : 'Live' }}
+                        </span>
+                        <span v-if="portStatus(account.uri, port.id)?.receiving" class="rounded bg-green-700 px-1.5 py-0.5 text-xs text-white">Receiving</span>
+                      </div>
+                      <p v-for="issue in port.issues" :key="issue" class="mt-1 text-xs text-red-300">{{ issue }}</p>
+                      <p v-if="portStatus(account.uri, port.id)?.lastError" class="mt-1 break-words text-xs text-amber-300">
+                        {{ portStatus(account.uri, port.id)?.lastError }}
+                      </p>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </div>
-        </article>
-      </div>
-    </div>
 
-    <Teleport to="body">
-      <div
-        v-if="modalOpen"
-        class="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/70 p-4 backdrop-blur-sm"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="talktome-mapping-dialog-title"
-        @click.self="closeModal"
-        @keydown.esc="closeModal"
-      >
-        <div class="my-4 w-full max-w-3xl rounded-xl border border-gray-700 bg-gray-800 shadow-2xl">
-          <div class="flex items-center justify-between border-b border-gray-700 p-5">
-            <div>
-              <h3 id="talktome-mapping-dialog-title" class="font-semibold text-white">
-                {{ editAccountUri ? 'Edit TalkToMe mapping' : 'Add TalkToMe mapping' }}
-              </h3>
-              <p class="mt-1 text-xs text-gray-400">No server credentials are shown or required here.</p>
+          <!-- GPIO inputs -->
+          <div>
+            <div class="flex items-center justify-between">
+              <h5 class="text-xs font-semibold uppercase tracking-wide text-gray-400">GPIO inputs (external trigger)</h5>
+              <button type="button" class="text-xs text-blue-300 hover:text-blue-200 disabled:opacity-40" :disabled="!userPortsFor(account.uri).length || drafts[account.uri].inputs.length >= 6" @click="addInput(account.uri)">
+                + Add input
+              </button>
             </div>
-            <button
-              type="button"
-              class="rounded p-1 text-gray-400 transition hover:bg-gray-700 hover:text-white"
-              aria-label="Close TalkToMe mapping form"
-              @click="closeModal"
-            >
-              <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-              </svg>
+            <p v-if="!drafts[account.uri].inputs.length" class="mt-1 text-xs text-gray-500">
+              A GPI of the SIP device (sent as DTMF) can key a TalkToMe user port.
+            </p>
+            <div v-for="(rule, index) in drafts[account.uri].inputs" :key="`in-${index}`" class="mt-2 grid grid-cols-1 gap-2 rounded border border-gray-700 p-2 sm:grid-cols-12">
+              <select v-model.number="rule.gpi" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none sm:col-span-2" aria-label="GPI">
+                <option v-for="n in gpioOptions" :key="n" :value="n">GPI {{ n }}</option>
+              </select>
+              <select v-model="rule.port" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none sm:col-span-3" aria-label="Port">
+                <option v-for="port in userPortsFor(account.uri)" :key="port.id" :value="port.id">{{ port.label }}</option>
+                <option v-if="rule.port && !userPortsFor(account.uri).some(port => port.id === rule.port)" :value="rule.port">{{ rule.port }} (not assigned)</option>
+              </select>
+              <select v-model="rule.action" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none sm:col-span-3" aria-label="Action">
+                <option value="ptt">Talk while held</option>
+                <option value="ptt-tap-lock">Hold to talk, tap to lock</option>
+                <option value="latch">Toggle on each press</option>
+              </select>
+              <select v-model="rule.talkTo" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none sm:col-span-3" aria-label="Talk to">
+                <option value="port">Port talk group (Admin)</option>
+                <option value="reply">Reply to last caller</option>
+                <option value="targets">Selected targets…</option>
+              </select>
+              <button type="button" class="text-xs text-red-300 hover:text-red-200 sm:col-span-1" @click="drafts[account.uri].inputs.splice(index, 1)">Remove</button>
+              <div v-if="rule.talkTo === 'targets'" class="flex flex-wrap gap-x-4 gap-y-1 sm:col-span-12">
+                <label v-for="target in catalogFor(account.uri, rule.port)" :key="`${target.type}:${target.id}`" class="inline-flex items-center gap-1.5 text-xs text-gray-300">
+                  <input v-model="rule.targets" type="checkbox" :value="`${target.type}:${target.id}`" class="h-3.5 w-3.5 rounded border-gray-600 bg-gray-700">
+                  {{ target.name }}
+                </label>
+              </div>
+              <p v-if="rule.talkTo === 'port' && portMode(account.uri, rule.port) === 'external'" class="text-xs text-amber-300 sm:col-span-12">
+                This port is in External mode: TalkToMe keeps no talk group for it. Select targets, and add
+                the user to its conferences in the Matrix to hear them.
+              </p>
+            </div>
+          </div>
+
+          <!-- GPIO outputs -->
+          <div>
+            <div class="flex items-center justify-between">
+              <h5 class="text-xs font-semibold uppercase tracking-wide text-gray-400">GPIO outputs (tally)</h5>
+              <button type="button" class="text-xs text-blue-300 hover:text-blue-200 disabled:opacity-40" :disabled="!portsFor(account.uri).length || drafts[account.uri].outputs.length >= 6" @click="addOutput(account.uri)">
+                + Add output
+              </button>
+            </div>
+            <div v-for="(rule, index) in drafts[account.uri].outputs" :key="`out-${index}`" class="mt-2 grid grid-cols-1 gap-2 rounded border border-gray-700 p-2 sm:grid-cols-12">
+              <select v-model.number="rule.gpo" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none sm:col-span-2" aria-label="GPO">
+                <option v-for="n in gpioOptions" :key="n" :value="n">GPO {{ n }}</option>
+              </select>
+              <select v-model="rule.port" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none sm:col-span-5" aria-label="Port">
+                <option v-for="port in portsFor(account.uri)" :key="port.id" :value="port.id">{{ port.label }}</option>
+                <option v-if="rule.port && !portsFor(account.uri).some(port => port.id === rule.port)" :value="rule.port">{{ rule.port }} (not assigned)</option>
+              </select>
+              <select v-model="rule.signal" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none sm:col-span-4" aria-label="Signal">
+                <option value="live">On while this port talks</option>
+                <option value="active">On while someone talks to it</option>
+              </select>
+              <button type="button" class="text-xs text-red-300 hover:text-red-200 sm:col-span-1" @click="drafts[account.uri].outputs.splice(index, 1)">Remove</button>
+            </div>
+          </div>
+
+          <!-- Device and mix -->
+          <details class="rounded border border-gray-700 p-3">
+            <summary class="cursor-pointer text-xs font-semibold uppercase tracking-wide text-gray-400">Device and local mix</summary>
+            <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label class="text-xs text-gray-400">Device name in TalkToMe
+                <input v-model.trim="drafts[account.uri].label" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none mt-1 w-full" maxlength="80">
+              </label>
+              <label class="text-xs text-gray-400">Device key (changes need idle calls)
+                <input v-model.trim="drafts[account.uri].key" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none mt-1 w-full" maxlength="48">
+              </label>
+              <label class="text-xs text-gray-400">Opus bitrate per channel
+                <select v-model.number="drafts[account.uri].bitrateBps" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none mt-1 w-full">
+                  <option v-for="rate in [24000, 32000, 48000, 64000, 96000, 128000]" :key="rate" :value="rate">{{ rate / 1000 }} kbit/s</option>
+                </select>
+              </label>
+              <label class="mt-5 inline-flex items-center gap-2 text-sm text-gray-200">
+                <input v-model="drafts[account.uri].mixLocalCallers" type="checkbox" class="h-4 w-4 rounded border-gray-600 bg-gray-700">
+                Concurrent SIP callers hear each other
+              </label>
+            </div>
+          </details>
+
+          <div class="flex justify-end gap-2">
+            <button type="button" class="rounded bg-gray-700 px-3 py-1.5 text-sm text-gray-200 hover:bg-gray-600" @click="resetDraft(account.uri)">Reset</button>
+            <button type="button" class="rounded bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50" :disabled="busyAccount === account.uri" @click="saveAccount(account.uri)">
+              {{ busyAccount === account.uri ? 'Saving…' : 'Save' }}
             </button>
           </div>
-
-          <form class="space-y-5 p-5" novalidate @submit.prevent="saveMapping">
-            <div
-              v-if="modalError"
-              id="talktome-form-error"
-              role="alert"
-              class="rounded-lg border border-red-700 bg-red-900/30 px-4 py-3 text-sm text-red-200"
-            >
-              {{ modalError }}
-            </div>
-
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div>
-                <label for="talktome-account" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                  SIP account
-                </label>
-                <select
-                  id="talktome-account"
-                  v-model="form.accountUri"
-                  required
-                  :disabled="Boolean(editAccountUri)"
-                  class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  <option value="" disabled>Select a configured account</option>
-                  <option v-for="account in availableAccounts" :key="account.uri" :value="account.uri">
-                    {{ account.displayName || account.uri }}
-                  </option>
-                  <option v-if="editAccountUri" :value="editAccountUri">
-                    {{ accountName(editAccountUri) }} — {{ editAccountUri }}
-                  </option>
-                </select>
-              </div>
-
-              <div>
-                <label for="talktome-endpoint" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                  TalkToMe endpoint
-                </label>
-                <select
-                  v-if="endpointOptions.length"
-                  id="talktome-endpoint"
-                  :value="endpointValue"
-                  required
-                  class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  @change="setEndpointFromValue(($event.target as HTMLSelectElement).value)"
-                >
-                  <option v-for="port in endpointOptions" :key="`${port.kind}:${port.id}`" :value="endpointOptionValue(port)">
-                    {{ endpointOptionLabel(port) }}{{ port.enabled ? '' : ' — disabled' }}
-                  </option>
-                  <option
-                    v-if="endpointFallbackValue && !selectedEndpointPort"
-                    :value="endpointFallbackValue"
-                  >
-                    {{ endpointFallbackLabel }} — not reported by server
-                  </option>
-                </select>
-                <div v-else class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <select
-                    id="talktome-endpoint"
-                    v-model="form.endpointKind"
-                    class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                    @change="applyEndpointDefaults"
-                  >
-                    <option value="user">User endpoint</option>
-                    <option value="feed">Feed endpoint</option>
-                  </select>
-                  <input
-                    v-model.number="endpointId"
-                    :aria-label="form.endpointKind === 'feed' ? 'TalkToMe feed ID' : 'TalkToMe user ID'"
-                    type="number"
-                    required
-                    min="1"
-                    step="1"
-                    inputmode="numeric"
-                    class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                    @input="applyEndpointDefaults"
-                  >
-                </div>
-                <p v-if="selectedEndpointPort && !selectedEndpointPort.enabled" class="mt-1 text-xs text-yellow-300">
-                  This server endpoint is currently disabled.
-                </p>
-              </div>
-
-              <div>
-                <label for="talktome-context-key" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                  Context key
-                </label>
-                <input
-                  id="talktome-context-key"
-                  v-model.trim="form.key"
-                  type="text"
-                  required
-                  maxlength="120"
-                  autocomplete="off"
-                  placeholder="Defaults to the user ID"
-                  class="w-full rounded bg-gray-700 px-3 py-2 font-mono text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  @input="contextKeyTouched = true"
-                >
-                <p class="mt-1 text-xs text-gray-500">Letters, numbers, _, ., :, @, and - only.</p>
-              </div>
-
-              <div class="flex items-center justify-between rounded-lg border border-gray-700 px-3 py-2">
-                <div>
-                  <p class="text-sm font-medium text-white">Mapping enabled</p>
-                  <p class="text-xs text-gray-500">Soft-disable without deleting settings.</p>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  :aria-checked="form.enabled"
-                  aria-label="Mapping enabled"
-                  class="relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  :class="form.enabled ? 'bg-green-600' : 'bg-gray-600'"
-                  @click="form.enabled = !form.enabled"
-                >
-                  <span
-                    class="inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform"
-                    :class="form.enabled ? 'translate-x-6' : 'translate-x-1'"
-                  />
-                </button>
-              </div>
-            </div>
-
-            <div
-              v-if="isFeedForm"
-              class="rounded-lg border border-blue-700/60 bg-blue-900/20 px-4 py-3 text-sm text-blue-100"
-            >
-              Feeds are send-only; SIP audio streams into the selected feed while the call is up.
-            </div>
-
-            <fieldset v-if="!isFeedForm" class="rounded-lg border border-gray-700 p-4">
-              <legend class="px-1 text-sm font-medium text-white">Conference or user target</legend>
-              <div v-if="targetOptions.length">
-                <label for="talktome-target" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                  Allowed target
-                </label>
-                <select
-                  id="talktome-target"
-                  :value="targetValue"
-                  required
-                  class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  @change="setTargetFromValue(($event.target as HTMLSelectElement).value)"
-                >
-                  <option v-for="target in targetOptions" :key="`${target.type}:${target.id}`" :value="`${target.type}:${target.id}`">
-                    {{ target.name }} — {{ target.type }} {{ target.id }}
-                  </option>
-                </select>
-                <details class="mt-3" :open="form.extraTargets.length > 0">
-                  <summary class="cursor-pointer text-xs font-medium uppercase tracking-wide text-gray-400">
-                    Also talk to ({{ form.extraTargets.length }})
-                  </summary>
-                  <p class="mt-2 text-xs text-gray-500">
-                    The primary target and these form a talk group: PTT talks to all of them at once.
-                  </p>
-                  <div class="mt-2 grid max-h-48 grid-cols-1 gap-1 overflow-y-auto sm:grid-cols-2">
-                    <label
-                      v-for="target in extraTargetOptions"
-                      :key="`extra-${target.type}:${target.id}`"
-                      class="flex items-center gap-2 text-sm text-gray-200"
-                    >
-                      <input
-                        v-model="form.extraTargets"
-                        type="checkbox"
-                        :value="`${target.type}:${target.id}`"
-                        class="rounded border-gray-600 bg-gray-700"
-                      >
-                      {{ target.name }} <span class="text-xs text-gray-500">{{ target.type }}</span>
-                    </label>
-                  </div>
-                </details>
-              </div>
-              <div v-else class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div>
-                  <label for="talktome-target-type" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                    Target type
-                  </label>
-                  <select
-                    id="talktome-target-type"
-                    v-model="form.targetType"
-                    class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                    <option value="conference">Conference</option>
-                    <option value="user">User</option>
-                  </select>
-                </div>
-                <div>
-                  <label for="talktome-target-id" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                    Target ID
-                  </label>
-                  <input
-                    id="talktome-target-id"
-                    v-model.number="form.targetId"
-                    type="number"
-                    required
-                    min="1"
-                    step="1"
-                    inputmode="numeric"
-                    class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                </div>
-              </div>
-            </fieldset>
-
-            <fieldset v-if="!isFeedForm" class="rounded-lg border border-gray-700 p-4">
-              <legend class="px-1 text-sm font-medium text-white">Push-to-talk</legend>
-              <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div>
-                  <label for="talktome-ptt-mode" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                    Mode
-                  </label>
-                  <select
-                    id="talktome-ptt-mode"
-                    v-model="form.pttMode"
-                    class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                    <option value="audio-level">Audio level</option>
-                    <option value="always-on">Always on</option>
-                    <option value="external">External GPI</option>
-                  </select>
-                </div>
-                <div v-if="form.pttMode === 'audio-level'">
-                  <label for="talktome-threshold" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                    Threshold (dB)
-                  </label>
-                  <input
-                    id="talktome-threshold"
-                    v-model.number="form.thresholdDb"
-                    type="number"
-                    required
-                    min="-120"
-                    max="-10"
-                    step="1"
-                    class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                </div>
-                <div v-else-if="form.pttMode === 'external'">
-                  <label for="talktome-gpi" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                    External GPI
-                  </label>
-                  <select
-                    id="talktome-gpi"
-                    v-model="form.gpi"
-                    required
-                    class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                    <option v-for="gpi in gpioOptions" :key="gpi" :value="gpi">GPI {{ gpi }}</option>
-                  </select>
-                </div>
-                <div>
-                  <label for="talktome-hold" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                    Hold (ms)
-                  </label>
-                  <input
-                    id="talktome-hold"
-                    v-model.number="form.holdMs"
-                    type="number"
-                    required
-                    min="0"
-                    max="60000"
-                    step="1"
-                    inputmode="numeric"
-                    class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                </div>
-              </div>
-              <p
-                v-if="form.pttMode === 'external' && formTalkGroup().some(target => target.type === 'conference')"
-                class="mt-3 text-xs text-yellow-300"
-              >
-                With External GPI, talktome does not join the bridge to its conference targets:
-                assign the bridge user to the conference in the talktome Matrix, or it neither hears nor reaches it.
-              </p>
-            </fieldset>
-
-            <fieldset class="rounded-lg border border-gray-700 p-4">
-              <legend class="px-1 text-sm font-medium text-white">Tally outputs</legend>
-              <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div>
-                  <label for="talktome-active-gpo" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                    Active GPO (optional)
-                  </label>
-                  <select
-                    id="talktome-active-gpo"
-                    v-model="form.activeGpo"
-                    class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                    <option value="">None</option>
-                    <option
-                      v-for="gpo in gpioOptions"
-                      :key="gpo"
-                      :value="gpo"
-                      :disabled="Number(form.liveGpo) === gpo"
-                    >
-                      GPO {{ gpo }}
-                    </option>
-                  </select>
-                </div>
-                <div>
-                  <label for="talktome-live-gpo" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                    Live GPO (optional)
-                  </label>
-                  <select
-                    id="talktome-live-gpo"
-                    v-model="form.liveGpo"
-                    class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                    <option value="">None</option>
-                    <option
-                      v-for="gpo in gpioOptions"
-                      :key="gpo"
-                      :value="gpo"
-                      :disabled="Number(form.activeGpo) === gpo"
-                    >
-                      GPO {{ gpo }}
-                    </option>
-                  </select>
-                </div>
-              </div>
-              <p class="mt-2 text-xs text-gray-500">Active and live tally must use different outputs.</p>
-            </fieldset>
-
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div>
-                <label for="talktome-bitrate" class="mb-1 block text-xs font-medium uppercase tracking-wide text-gray-400">
-                  Audio bitrate (bps)
-                </label>
-                <input
-                  id="talktome-bitrate"
-                  v-model.number="form.bitrateBps"
-                  type="number"
-                  required
-                  min="6000"
-                  max="510000"
-                  step="1000"
-                  inputmode="numeric"
-                  class="w-full rounded bg-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                >
-              </div>
-              <div class="flex items-center justify-between rounded-lg border border-gray-700 px-3 py-2">
-                <div>
-                  <p class="text-sm font-medium text-white">Mix local callers</p>
-                  <p class="text-xs text-gray-500">Include other local SIP callers in the mix.</p>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  :aria-checked="form.mixLocalCallers"
-                  aria-label="Mix local callers"
-                  class="relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  :class="form.mixLocalCallers ? 'bg-green-600' : 'bg-gray-600'"
-                  @click="form.mixLocalCallers = !form.mixLocalCallers"
-                >
-                  <span
-                    class="inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform"
-                    :class="form.mixLocalCallers ? 'translate-x-6' : 'translate-x-1'"
-                  />
-                </button>
-              </div>
-            </div>
-
-            <div class="flex flex-col-reverse gap-3 border-t border-gray-700 pt-4 sm:flex-row sm:justify-end">
-              <button
-                type="button"
-                class="rounded bg-gray-700 px-4 py-2 text-sm text-gray-200 transition hover:bg-gray-600"
-                @click="closeModal"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                :disabled="saving"
-                class="rounded bg-blue-600 px-5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {{ saving ? 'Saving…' : 'Save mapping' }}
-              </button>
-            </div>
-          </form>
         </div>
+      </article>
+
+      <div v-if="orphanPorts.length" class="rounded-lg border border-amber-700/70 bg-amber-900/20 px-4 py-3 text-sm text-amber-100">
+        <p class="font-medium">TalkToMe ports on this bridge that use no exposed SIP account</p>
+        <ul class="mt-1 list-disc pl-5 text-amber-200/90">
+          <li v-for="port in orphanPorts" :key="port.id">{{ port.label }}: {{ port.issues.join('; ') }}</li>
+        </ul>
       </div>
-    </Teleport>
+    </div>
   </section>
 </template>
 
@@ -747,17 +282,15 @@ import type {
   TalktomeAccountMapping,
   TalktomeAccountMappingInput,
   TalktomeBridgeConfigResponse,
-  TalktomeFeedAccountMapping,
   TalktomeBridgeGlobalStatus,
-  TalktomeBridgeServerFeedPort,
-  TalktomeBridgeServerUserPort,
+  TalktomeBridgePortStatus,
+  TalktomeBridgeServerPort,
   TalktomeBridgeStatus,
-  TalktomeEndpointKind,
+  TalktomeGpioAction,
+  TalktomeGpioSignal,
   TalktomePttMode,
   TalktomeTarget,
-  TalktomeTargetType,
 } from '~/types';
-import { talktomeTalkGroup } from '~/types';
 
 const props = defineProps<{
   accounts: Account[];
@@ -765,207 +298,243 @@ const props = defineProps<{
   statuses: TalktomeBridgeStatus[];
 }>();
 
-type MappingEntry = {
-  accountUri: string;
-  mapping: TalktomeAccountMapping;
-};
-
-type MappingForm = {
-  accountUri: string;
-  enabled: boolean;
-  key: string;
-  endpointKind: TalktomeEndpointKind;
-  talktomeUserId: number;
-  talktomeFeedId: number;
-  targetType: TalktomeTargetType;
-  targetId: number;
-  /** Further talk group members as `type:id`. */
-  extraTargets: string[];
-  pttMode: TalktomePttMode;
-  thresholdDb: number;
-  holdMs: number;
+interface InputDraft {
   gpi: number;
-  activeGpo: number | '';
-  liveGpo: number | '';
+  port: string;
+  action: TalktomeGpioAction;
+  talkTo: 'port' | 'reply' | 'targets';
+  /** `type:id` of each selected target. */
+  targets: string[];
+}
+
+interface OutputDraft {
+  gpo: number;
+  port: string;
+  signal: TalktomeGpioSignal;
+}
+
+interface AccountDraft {
+  label: string;
+  key: string;
   mixLocalCallers: boolean;
   bitrateBps: number;
-};
+  inputs: InputDraft[];
+  outputs: OutputDraft[];
+}
 
-type MutationResponse = {
-  requiresRestart?: boolean;
-  runtimeRefreshed?: boolean;
-  runtimeError?: string;
-};
-
+const gpioOptions = [1, 2, 3, 4, 5, 6] as const;
 const featureEnabled = ref<boolean | null>(null);
 const mappings = ref<Record<string, TalktomeAccountMapping>>({});
 const server = ref<TalktomeBridgeConfigResponse['server']>(null);
 const apiGlobalStatus = ref<TalktomeBridgeGlobalStatus | null>(null);
 const apiStatuses = ref<TalktomeBridgeStatus[]>([]);
+const drafts = reactive<Record<string, AccountDraft>>({});
 const loading = ref(false);
-const saving = ref(false);
 const fetchError = ref('');
 const actionError = ref('');
 const actionMessage = ref('');
 const busyAccount = ref<string | null>(null);
-const removeTarget = ref<string | null>(null);
-const modalOpen = ref(false);
-const modalError = ref('');
-const editAccountUri = ref<string | null>(null);
-const contextKeyTouched = ref(false);
-const gpioOptions = [1, 2, 3, 4, 5, 6] as const;
+let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
-const form = reactive<MappingForm>({
-  accountUri: '',
-  enabled: true,
-  key: '',
-  endpointKind: 'user',
-  talktomeUserId: 0,
-  talktomeFeedId: 0,
-  targetType: 'conference',
-  targetId: 0,
-  extraTargets: [],
-  pttMode: 'audio-level',
-  thresholdDb: -45,
-  holdMs: 300,
-  gpi: 1,
-  activeGpo: '',
-  liveGpo: '',
-  mixLocalCallers: true,
-  bitrateBps: 64_000,
-});
-
-const currentGlobalStatus = computed(
-  () => props.globalStatus ?? apiGlobalStatus.value,
-);
-
-const userPorts = computed(() => server.value?.userPorts ?? []);
-const feedPorts = computed(() => server.value?.feedPorts ?? []);
-const endpointOptions = computed<Array<TalktomeBridgeServerUserPort | TalktomeBridgeServerFeedPort>>(
-  () => [
-    ...userPorts.value,
-    ...feedPorts.value,
-  ],
-);
+const currentGlobalStatus = computed(() => props.globalStatus ?? apiGlobalStatus.value);
+const currentStatuses = computed(() => (props.statuses.length ? props.statuses : apiStatuses.value));
 
 const configuredAccounts = computed(() =>
   props.accounts
     .filter(account => account.configured !== false && Boolean(account.uri))
     .slice()
-    .sort((left, right) =>
-      (left.displayName || left.uri).localeCompare(right.displayName || right.uri),
-    ),
+    .sort((left, right) => (left.displayName || left.uri).localeCompare(right.displayName || right.uri)),
 );
 
-const availableAccounts = computed(() => {
-  const mappedUris = new Set(
-    Object.keys(mappings.value).map(accountUri => normalizeUri(accountUri)),
-  );
-  return configuredAccounts.value.filter(
-    account => !mappedUris.has(normalizeUri(account.uri)),
-  );
-});
-
-const mappingEntries = computed<MappingEntry[]>(() =>
-  Object.entries(mappings.value)
-    .map(([accountUri, mapping]) => ({ accountUri, mapping }))
-    .sort((left, right) =>
-      accountName(left.accountUri).localeCompare(accountName(right.accountUri)),
-    ),
+const orphanPorts = computed(() =>
+  (server.value?.ports ?? []).filter(port => !port.accountUri && port.issues.length),
 );
 
-const isFeedForm = computed(() => form.endpointKind === 'feed');
-
-const endpointValue = computed(() =>
-  form.endpointKind === 'feed'
-    ? `feed:${Number(form.talktomeFeedId) || ''}`
-    : `user:${Number(form.talktomeUserId) || ''}`,
-);
-
-const endpointFallbackValue = computed(() => {
-  if (form.endpointKind === 'feed' && Number(form.talktomeFeedId) > 0) {
-    return `feed:${Number(form.talktomeFeedId)}`;
-  }
-  if (form.endpointKind === 'user' && Number(form.talktomeUserId) > 0) {
-    return `user:${Number(form.talktomeUserId)}`;
-  }
-  return '';
-});
-
-const endpointFallbackLabel = computed(() =>
-  form.endpointKind === 'feed'
-    ? `Feed ${Number(form.talktomeFeedId) || ''}`
-    : `User ${Number(form.talktomeUserId) || ''}`,
-);
-
-const endpointId = computed({
-  get: () =>
-    form.endpointKind === 'feed' ? form.talktomeFeedId : form.talktomeUserId,
-  set: (value: number) => {
-    if (form.endpointKind === 'feed') form.talktomeFeedId = Number(value);
-    else form.talktomeUserId = Number(value);
-  },
-});
-
-const selectedEndpointPort = computed(() =>
-  endpointOptions.value.find(port =>
-    port.kind === form.endpointKind &&
-    (port.kind === 'feed'
-      ? port.feedId === Number(form.talktomeFeedId)
-      : port.userId === Number(form.talktomeUserId)),
-  ),
-);
-
-const targetOptions = computed(
-  () =>
-    selectedEndpointPort.value?.kind === 'user'
-      ? selectedEndpointPort.value.triggerTargets
-      : [],
-);
-
-const targetValue = computed(
-  () => `${form.targetType}:${form.targetId}`,
-);
-
-const extraTargetOptions = computed(() =>
-  targetOptions.value.filter(target => `${target.type}:${target.id}` !== targetValue.value),
-);
-
-/** Talk group from the form: the primary target first, then the extras. */
-function formTalkGroup(): TalktomeTarget[] {
-  const group: TalktomeTarget[] = [{ type: form.targetType, id: Number(form.targetId) }];
-  for (const value of form.extraTargets) {
-    const [type, rawId] = value.split(':');
-    const id = Number(rawId);
-    if ((type !== 'conference' && type !== 'user') || !Number.isSafeInteger(id) || id < 1) continue;
-    if (!group.some(target => target.type === type && target.id === id)) group.push({ type, id });
-  }
-  return group;
+function normalizeUri(uri: string): string {
+  const wrapped = uri.match(/<\s*(sip:[^>]*)\s*>/i);
+  const value = (wrapped ? wrapped[1] : uri).trim().toLowerCase();
+  return value.startsWith('sip:') ? value : `sip:${value}`;
 }
 
-function extraTargetValues(targets: TalktomeTarget[] | undefined): string[] {
-  return (targets ?? []).slice(1).map(target => `${target.type}:${target.id}`);
+function mappingFor(uri: string): TalktomeAccountMapping | undefined {
+  const key = normalizeUri(uri);
+  return Object.entries(mappings.value).find(([candidate]) => normalizeUri(candidate) === key)?.[1];
+}
+
+function statusFor(uri: string): TalktomeBridgeStatus | undefined {
+  const key = normalizeUri(uri);
+  return currentStatuses.value.find(status => normalizeUri(status.accountUri) === key);
+}
+
+function portStatus(uri: string, portId: string): TalktomeBridgePortStatus | undefined {
+  return statusFor(uri)?.ports.find(port => port.portId === portId);
+}
+
+function portsFor(uri: string): TalktomeBridgeServerPort[] {
+  const key = normalizeUri(uri);
+  return (server.value?.ports ?? []).filter(port => port.accountUri && normalizeUri(port.accountUri) === key);
+}
+
+function userPortsFor(uri: string): TalktomeBridgeServerPort[] {
+  return portsFor(uri).filter(port => port.kind === 'user');
+}
+
+function catalogFor(uri: string, portId: string) {
+  return portsFor(uri).find(port => port.id === portId)?.triggerTargets ?? [];
+}
+
+function portMode(uri: string, portId: string): TalktomePttMode | undefined {
+  return portsFor(uri).find(port => port.id === portId)?.trigger?.mode;
+}
+
+function channelLabel(selection: TalktomeBridgeServerPort['input']): string {
+  if (!selection || !selection.deviceId || selection.deviceId === 'bridge:none') return 'none';
+  if (!selection.deviceId.startsWith('baresip:')) return selection.deviceId;
+  return selection.leftChannel === selection.rightChannel
+    ? `Ch ${selection.leftChannel}`
+    : `Ch ${selection.leftChannel}/${selection.rightChannel}`;
+}
+
+function modeLabel(mode: TalktomePttMode): string {
+  return mode === 'audio-level' ? 'Audio level' : mode === 'always-on' ? 'Always on' : 'External';
+}
+
+function targetNames(port: TalktomeBridgeServerPort, targets: TalktomeTarget[]): string {
+  return targets
+    .map(target => port.triggerTargets.find(entry => entry.type === target.type && entry.id === target.id)?.name
+      ?? `${target.type} ${target.id}`)
+    .join(', ');
+}
+
+function draftFrom(mapping: TalktomeAccountMapping): AccountDraft {
+  return {
+    label: mapping.label,
+    key: mapping.key,
+    mixLocalCallers: mapping.mixLocalCallers,
+    bitrateBps: mapping.bitrateBps,
+    inputs: mapping.gpio.inputs.map(rule => ({
+      gpi: rule.gpi,
+      port: rule.port,
+      action: rule.action,
+      talkTo: rule.talkTo.kind,
+      targets: rule.talkTo.kind === 'targets' ? rule.talkTo.targets.map(target => `${target.type}:${target.id}`) : [],
+    })),
+    outputs: mapping.gpio.outputs.map(rule => ({ ...rule })),
+  };
+}
+
+function resetDraft(uri: string) {
+  const mapping = mappingFor(uri);
+  if (mapping) drafts[uri] = draftFrom(mapping);
+}
+
+function syncDrafts() {
+  for (const account of configuredAccounts.value) {
+    const mapping = mappingFor(account.uri);
+    if (mapping && !drafts[account.uri]) drafts[account.uri] = draftFrom(mapping);
+  }
+}
+
+function freeIndex(used: number[]): number {
+  return gpioOptions.find(n => !used.includes(n)) ?? 1;
+}
+
+function addInput(uri: string) {
+  const draft = drafts[uri];
+  draft.inputs.push({
+    gpi: freeIndex(draft.inputs.map(rule => rule.gpi)),
+    port: userPortsFor(uri)[0]?.id ?? '',
+    action: 'ptt',
+    talkTo: 'port',
+    targets: [],
+  });
+}
+
+function addOutput(uri: string) {
+  const draft = drafts[uri];
+  draft.outputs.push({
+    gpo: freeIndex(draft.outputs.map(rule => rule.gpo)),
+    port: portsFor(uri)[0]?.id ?? '',
+    signal: 'live',
+  });
+}
+
+function payloadFrom(uri: string, enabled: boolean): TalktomeAccountMappingInput {
+  const draft = drafts[uri];
+  const mapping = mappingFor(uri);
+  if (!draft) {
+    return mapping
+      ? { enabled, label: mapping.label, key: mapping.key, mixLocalCallers: mapping.mixLocalCallers, bitrateBps: mapping.bitrateBps, gpio: mapping.gpio }
+      : { enabled };
+  }
+  return {
+    enabled,
+    label: draft.label,
+    key: draft.key,
+    mixLocalCallers: draft.mixLocalCallers,
+    bitrateBps: draft.bitrateBps,
+    gpio: {
+      inputs: draft.inputs.map(rule => ({
+        gpi: rule.gpi,
+        port: rule.port,
+        action: rule.action,
+        talkTo: rule.talkTo === 'targets'
+          ? {
+              kind: 'targets',
+              targets: rule.targets.map((value) => {
+                const [type, id] = value.split(':');
+                return { type: type as TalktomeTarget['type'], id: Number(id) };
+              }),
+            }
+          : { kind: rule.talkTo },
+      })),
+      outputs: draft.outputs.map(rule => ({ ...rule })),
+    },
+  };
+}
+
+async function putAccount(uri: string, body: TalktomeAccountMappingInput) {
+  busyAccount.value = uri;
+  actionError.value = '';
+  actionMessage.value = '';
+  try {
+    const result = await $fetch<{ runtimeError?: string; requiresRestart?: boolean }>(
+      `/api/talktome-bridge/accounts/${encodeURIComponent(uri)}`,
+      { method: 'PUT', body },
+    );
+    actionMessage.value = result.runtimeError
+      ? `Saved; the bridge reported: ${result.runtimeError}`
+      : result.requiresRestart
+        ? 'Saved. The account audio devices changed; restart baresip if calls do not use the bridge.'
+        : 'Saved.';
+    delete drafts[uri];
+    await loadConfig();
+  } catch (error) {
+    actionError.value = apiErrorMessage(error, 'Saving failed');
+  } finally {
+    busyAccount.value = null;
+  }
+}
+
+function toggleExposure(uri: string, enabled: boolean) {
+  return putAccount(uri, payloadFrom(uri, enabled));
+}
+
+function saveAccount(uri: string) {
+  return putAccount(uri, payloadFrom(uri, true));
 }
 
 async function loadConfig() {
   loading.value = true;
   fetchError.value = '';
   try {
-    const data = await $fetch<TalktomeBridgeConfigResponse>(
-      '/api/talktome-bridge/config',
-    );
+    const data = await $fetch<TalktomeBridgeConfigResponse>('/api/talktome-bridge/config');
     featureEnabled.value = data.enabled;
-    if (!data.enabled) {
-      mappings.value = {};
-      server.value = null;
-      apiGlobalStatus.value = data.globalStatus;
-      apiStatuses.value = [];
-      return;
-    }
     mappings.value = data.mappings;
     server.value = data.server;
     apiGlobalStatus.value = data.globalStatus;
     apiStatuses.value = data.statuses;
+    syncDrafts();
   } catch (error) {
     fetchError.value = apiErrorMessage(error, 'Unable to load bridge configuration');
   } finally {
@@ -973,525 +542,63 @@ async function loadConfig() {
   }
 }
 
-function openAdd() {
-  void loadConfig().then(() => {
-    const account = availableAccounts.value[0];
-    if (!account) return;
-    const port = preferredEndpoint(endpointOptions.value);
-    const target = preferredTarget(port);
-    Object.assign(form, {
-      accountUri: account.uri,
-      enabled: true,
-      key: port ? defaultEndpointKey(port) : '',
-      endpointKind: port?.kind ?? 'user',
-      talktomeUserId: port?.kind === 'user' ? port.userId : 0,
-      talktomeFeedId: port?.kind === 'feed' ? port.feedId : 0,
-      targetType: target?.type ?? 'conference',
-      targetId: target?.id ?? 0,
-      extraTargets: port?.kind === 'user' ? extraTargetValues(port.trigger.targets) : [],
-      pttMode: port?.kind === 'user' ? port.trigger.mode : 'audio-level',
-      thresholdDb: port?.kind === 'user' ? port.trigger.thresholdDb : -45,
-      holdMs: 300,
-      gpi: 1,
-      activeGpo: '',
-      liveGpo: '',
-      mixLocalCallers: true,
-      bitrateBps: 64_000,
-    } satisfies MappingForm);
-    contextKeyTouched.value = false;
-    editAccountUri.value = null;
-    modalError.value = '';
-    modalOpen.value = true;
-  });
-}
-
-function openEdit(accountUri: string, mapping: TalktomeAccountMapping) {
-  Object.assign(form, {
-    accountUri,
-    enabled: mapping.enabled,
-    key: mapping.key,
-    endpointKind: mapping.endpointKind ?? 'user',
-    talktomeUserId: mapping.talktomeUserId ?? 0,
-    talktomeFeedId: mapping.talktomeFeedId ?? 0,
-    targetType: mapping.target?.type ?? 'conference',
-    targetId: mapping.target?.id ?? 0,
-    extraTargets: extraTargetValues(talktomeTalkGroup(mapping)),
-    pttMode: mapping.ptt.mode,
-    thresholdDb: mapping.ptt.thresholdDb,
-    holdMs: mapping.ptt.holdMs,
-    gpi: mapping.ptt.gpi,
-    activeGpo: mapping.tally.activeGpo ?? '',
-    liveGpo: mapping.tally.liveGpo ?? '',
-    mixLocalCallers: mapping.mixLocalCallers,
-    bitrateBps: mapping.bitrateBps,
-  } satisfies MappingForm);
-  contextKeyTouched.value = true;
-  editAccountUri.value = accountUri;
-  modalError.value = '';
-  modalOpen.value = true;
-}
-
-function closeModal() {
-  if (saving.value) return;
-  modalOpen.value = false;
-  modalError.value = '';
-}
-
-function applyEndpointDefaults() {
-  const port = selectedEndpointPort.value;
-  if (!port) {
-    if (!contextKeyTouched.value) {
-      form.key =
-        form.endpointKind === 'feed'
-          ? form.talktomeFeedId
-            ? `feed-${form.talktomeFeedId}`
-            : ''
-          : String(form.talktomeUserId || '');
-    }
-    return;
-  }
-  if (!contextKeyTouched.value) {
-    form.key = defaultEndpointKey(port);
-  }
-  if (port.kind === 'feed') {
-    form.endpointKind = 'feed';
-    form.talktomeFeedId = port.feedId;
-    return;
-  }
-  form.endpointKind = 'user';
-  form.talktomeUserId = port.userId;
-  form.pttMode = port.trigger.mode;
-  form.thresholdDb = port.trigger.thresholdDb;
-  const target = port.trigger.targets?.[0] ?? port.trigger.target ?? port.triggerTargets[0];
-  if (target) {
-    form.targetType = target.type;
-    form.targetId = target.id;
-  }
-  form.extraTargets = extraTargetValues(port.trigger.targets);
-}
-
-function setEndpointFromValue(value: string) {
-  const [kind, rawId] = value.split(':');
-  const id = Number(rawId);
-  if ((kind !== 'user' && kind !== 'feed') || !Number.isSafeInteger(id) || id < 1) {
-    return;
-  }
-  form.endpointKind = kind;
-  if (kind === 'feed') form.talktomeFeedId = id;
-  else form.talktomeUserId = id;
-  applyEndpointDefaults();
-}
-
-function setTargetFromValue(value: string) {
-  const [type, rawId] = value.split(':');
-  if (type !== 'conference' && type !== 'user') return;
-  form.targetType = type;
-  form.targetId = Number(rawId);
-}
-
-async function saveMapping() {
-  const validationError = validateForm();
-  if (validationError) {
-    modalError.value = validationError;
-    return;
-  }
-  saving.value = true;
-  modalError.value = '';
-  actionError.value = '';
-  actionMessage.value = '';
-  try {
-    const result = await putMapping(form.accountUri, formPayload());
-    await loadConfig();
-    modalOpen.value = false;
-    reportMutationResult(result, 'Mapping saved.');
-  } catch (error) {
-    modalError.value = apiErrorMessage(error, 'Unable to save mapping');
-  } finally {
-    saving.value = false;
-  }
-}
-
-async function toggleMapping(
-  accountUri: string,
-  mapping: TalktomeAccountMapping,
-) {
-  busyAccount.value = accountUri;
-  actionError.value = '';
-  actionMessage.value = '';
-  try {
-    const result = await putMapping(accountUri, mappingPayload(mapping, !mapping.enabled));
-    await loadConfig();
-    reportMutationResult(
-      result,
-      `Mapping ${mapping.enabled ? 'disabled' : 'enabled'}.`,
-    );
-  } catch (error) {
-    actionError.value = apiErrorMessage(error, 'Unable to update mapping');
-  } finally {
-    busyAccount.value = null;
-  }
-}
-
-async function removeMapping(accountUri: string) {
-  busyAccount.value = accountUri;
-  actionError.value = '';
-  actionMessage.value = '';
-  try {
-    const result = await $fetch<MutationResponse>(
-      `/api/talktome-bridge/accounts/${encodeURIComponent(accountUri)}`,
-      { method: 'DELETE' },
-    );
-    removeTarget.value = null;
-    await loadConfig();
-    reportMutationResult(result, 'Mapping removed.');
-  } catch (error) {
-    actionError.value = apiErrorMessage(error, 'Unable to remove mapping');
-  } finally {
-    busyAccount.value = null;
-  }
-}
-
-function putMapping(
-  accountUri: string,
-  body: TalktomeAccountMappingInput,
-): Promise<MutationResponse> {
-  return $fetch<MutationResponse>(
-    `/api/talktome-bridge/accounts/${encodeURIComponent(accountUri)}`,
-    { method: 'PUT', body },
-  );
-}
-
-function formPayload(): TalktomeAccountMappingInput {
-  return {
-    enabled: form.enabled,
-    key: form.key.trim(),
-    endpointKind: form.endpointKind,
-    ...(form.endpointKind === 'feed'
-      ? { talktomeFeedId: Number(form.talktomeFeedId), target: null }
-      : {
-          talktomeUserId: Number(form.talktomeUserId),
-          target: {
-            type: form.targetType,
-            id: Number(form.targetId),
-          },
-          ...(formTalkGroup().length > 1 ? { targets: formTalkGroup() } : {}),
-        }),
-    ptt: {
-      mode: form.pttMode,
-      thresholdDb: Number(form.thresholdDb),
-      holdMs: Number(form.holdMs),
-      gpi: Number(form.gpi),
-    },
-    tally: {
-      ...(form.activeGpo !== '' ? { activeGpo: Number(form.activeGpo) } : {}),
-      ...(form.liveGpo !== '' ? { liveGpo: Number(form.liveGpo) } : {}),
-    },
-    mixLocalCallers: form.mixLocalCallers,
-    bitrateBps: Number(form.bitrateBps),
-  };
-}
-
-function mappingPayload(
-  mapping: TalktomeAccountMapping,
-  enabled: boolean,
-): TalktomeAccountMappingInput {
-  return {
-    enabled,
-    key: mapping.key,
-    endpointKind: mapping.endpointKind ?? 'user',
-    ...(isFeedMapping(mapping)
-      ? { talktomeFeedId: mapping.talktomeFeedId, target: null }
-      : {
-          talktomeUserId: mapping.talktomeUserId,
-          target: mapping.target ? { ...mapping.target } : null,
-          ...(mapping.targets ? { targets: mapping.targets.map(target => ({ ...target })) } : {}),
-        }),
-    ptt: { ...mapping.ptt },
-    tally: { ...mapping.tally },
-    mixLocalCallers: mapping.mixLocalCallers,
-    bitrateBps: mapping.bitrateBps,
-  };
-}
-
-function validateForm(): string {
-  if (!form.accountUri.trim()) return 'Select a configured SIP account.';
-  if (form.endpointKind === 'feed') {
-    if (
-      !Number.isSafeInteger(Number(form.talktomeFeedId)) ||
-      Number(form.talktomeFeedId) < 1
-    ) {
-      return 'TalkToMe feed endpoint must be a positive integer.';
-    }
-  } else if (
-    !Number.isSafeInteger(Number(form.talktomeUserId)) ||
-    Number(form.talktomeUserId) < 1
-  ) {
-    return 'TalkToMe user endpoint must be a positive integer.';
-  }
-  if (
-    !form.key.trim() ||
-    form.key.trim().length > 120 ||
-    !/^[A-Za-z0-9_.:@-]+$/.test(form.key.trim())
-  ) {
-    return 'Context key must be 1–120 characters and contain only letters, numbers, _, ., :, @, or -.';
-  }
-  if (!isFeedForm.value) {
-    if (!Number.isSafeInteger(Number(form.targetId)) || Number(form.targetId) < 1) {
-      return 'Target ID must be a positive integer.';
-    }
-    const allowedTargets = targetOptions.value;
-    if (
-      allowedTargets.length &&
-      !allowedTargets.some(
-        target => target.type === form.targetType && target.id === Number(form.targetId),
-      )
-    ) {
-      return 'Select a target allowed for this TalkToMe user endpoint.';
-    }
-    if (
-      allowedTargets.length &&
-      formTalkGroup().some(
-        member => !allowedTargets.some(target => target.type === member.type && target.id === member.id),
-      )
-    ) {
-      return 'Every talk group target must be allowed for this TalkToMe user endpoint.';
-    }
-  }
-  if (
-    !Number.isFinite(Number(form.thresholdDb)) ||
-    Number(form.thresholdDb) < -120 ||
-    Number(form.thresholdDb) > -10
-  ) {
-    return 'Audio threshold must be between -120 and -10 dB.';
-  }
-  if (
-    !Number.isSafeInteger(Number(form.holdMs)) ||
-    Number(form.holdMs) < 0 ||
-    Number(form.holdMs) > 60_000
-  ) {
-    return 'PTT hold must be an integer between 0 and 60000 ms.';
-  }
-  if (!gpioOptions.includes(Number(form.gpi) as (typeof gpioOptions)[number])) {
-    return 'External GPI must be between 1 and 6.';
-  }
-  const activeGpo = form.activeGpo === '' ? undefined : Number(form.activeGpo);
-  const liveGpo = form.liveGpo === '' ? undefined : Number(form.liveGpo);
-  if (
-    (activeGpo !== undefined &&
-      !gpioOptions.includes(activeGpo as (typeof gpioOptions)[number])) ||
-    (liveGpo !== undefined &&
-      !gpioOptions.includes(liveGpo as (typeof gpioOptions)[number]))
-  ) {
-    return 'Tally GPO values must be between 1 and 6.';
-  }
-  if (activeGpo !== undefined && activeGpo === liveGpo) {
-    return 'Active and live tally cannot use the same GPO.';
-  }
-  if (
-    !Number.isSafeInteger(Number(form.bitrateBps)) ||
-    Number(form.bitrateBps) < 6_000 ||
-    Number(form.bitrateBps) > 510_000
-  ) {
-    return 'Audio bitrate must be an integer between 6000 and 510000 bps.';
-  }
-  return '';
-}
-
-function runtimeStatusFor(accountUri: string): TalktomeBridgeStatus | undefined {
-  const statuses = props.globalStatus !== null ? props.statuses : apiStatuses.value;
-  const key = normalizeUri(accountUri);
-  return statuses.find(status => normalizeUri(status.accountUri) === key);
-}
-
-function reportMutationResult(result: MutationResponse, successMessage: string) {
-  if (result.runtimeError) {
-    actionError.value = `${successMessage} Runtime refresh failed: ${result.runtimeError}`;
-    return;
-  }
-  actionMessage.value = result.requiresRestart
-    ? `${successMessage} Restart baresip to apply the audio device change.`
-    : successMessage;
-}
-
-function accountName(accountUri: string): string {
-  const key = normalizeUri(accountUri);
-  return (
-    configuredAccounts.value.find(account => normalizeUri(account.uri) === key)
-      ?.displayName || accountUri
-  );
-}
-
-function isFeedMapping(
-  mapping: TalktomeAccountMapping,
-): mapping is TalktomeFeedAccountMapping {
-  return (mapping.endpointKind ?? 'user') === 'feed';
-}
-
-function endpointLabel(mapping: TalktomeAccountMapping): string {
-  if (isFeedMapping(mapping)) {
-    const feedId = mapping.talktomeFeedId ?? 0;
-    const port = feedPorts.value.find(candidate => candidate.feedId === feedId);
-    return port ? `${port.label} (feed ${feedId})` : `Feed ${feedId}`;
-  }
-  const userId = mapping.talktomeUserId ?? 0;
-  const port = userPorts.value.find(candidate => candidate.userId === userId);
-  return port ? `${port.label} (user ${userId})` : `User ${userId}`;
-}
-
-function targetLabel(target: TalktomeTarget | null): string {
-  if (!target) return 'None';
-  const portTarget = userPorts.value
-    .flatMap(port => port.triggerTargets)
-    .find(candidate => candidate.type === target.type && candidate.id === target.id);
-  return portTarget
-    ? `${portTarget.name} (${target.type} ${target.id})`
-    : `${capitalize(target.type)} ${target.id}`;
-}
-
-function endpointOptionValue(
-  port: TalktomeBridgeServerUserPort | TalktomeBridgeServerFeedPort,
-): string {
-  return port.kind === 'feed' ? `feed:${port.feedId}` : `user:${port.userId}`;
-}
-
-function endpointOptionLabel(
-  port: TalktomeBridgeServerUserPort | TalktomeBridgeServerFeedPort,
-): string {
-  return port.kind === 'feed'
-    ? `${port.label} (feed ${port.feedId})`
-    : `${port.label} (user ${port.userId})`;
-}
-
-function defaultEndpointKey(
-  port: TalktomeBridgeServerUserPort | TalktomeBridgeServerFeedPort,
-): string {
-  return port.kind === 'feed' ? `feed-${port.feedId}` : String(port.userId);
-}
-
-function preferredEndpoint(
-  ports: Array<TalktomeBridgeServerUserPort | TalktomeBridgeServerFeedPort>,
-): TalktomeBridgeServerUserPort | TalktomeBridgeServerFeedPort | undefined {
-  return ports.find(port => port.enabled) ?? ports[0];
-}
-
-function pttLabel(mapping: TalktomeAccountMapping): string {
-  if (mapping.ptt.mode === 'always-on') return 'Always on';
-  if (mapping.ptt.mode === 'audio-level') return `${mapping.ptt.thresholdDb} dB`;
-  return `External GPI ${mapping.ptt.gpi}`;
-}
-
-function preferredTarget(
-  port: TalktomeBridgeServerUserPort | TalktomeBridgeServerFeedPort | undefined,
-): TalktomeTarget | undefined {
-  return port?.kind === 'user'
-    ? port.trigger.target ?? port.triggerTargets[0]
-    : undefined;
-}
-
-function phaseDotClass(phase?: string): string {
-  if (phase === 'connected') return 'bg-green-500';
-  if (phase === 'starting' || phase === 'stopping' || phase === 'waiting-baresip') {
-    return 'bg-yellow-400';
-  }
-  if (phase === 'degraded') return 'bg-orange-400';
-  if (phase === 'failed') return 'bg-red-500';
-  return 'bg-gray-500';
-}
-
-function phaseBadgeClass(phase?: string): string {
-  if (phase === 'connected') return 'bg-green-900/50 text-green-300';
-  if (phase === 'starting' || phase === 'stopping') {
-    return 'bg-yellow-900/50 text-yellow-300';
-  }
-  if (phase === 'degraded') return 'bg-orange-900/50 text-orange-300';
-  if (phase === 'failed') return 'bg-red-900/50 text-red-300';
-  return 'bg-gray-700 text-gray-300';
+function apiErrorMessage(error: unknown, fallback: string): string {
+  const data = (error as { data?: { message?: string; data?: { issues?: string[] } } })?.data;
+  const issues = data?.data?.issues;
+  if (issues?.length) return `${data?.message ?? fallback}: ${issues.join('; ')}`;
+  return data?.message || (error instanceof Error ? error.message : fallback);
 }
 
 function formatPhase(phase?: string): string {
   if (!phase) return 'Unknown';
-  return phase
-    .split('-')
-    .map(capitalize)
-    .join(' ');
+  return phase.split('-').map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
 }
 
-function eventTransportLabel(
-  transport: TalktomeBridgeStatus['eventTransport'] | undefined,
-): string {
-  if (transport === 'sse') return 'SSE';
-  if (transport === 'poll') return 'Polling';
-  if (transport === 'disconnected') return 'Disconnected';
-  return 'Unavailable';
-}
-
-function capitalize(value: string): string {
-  return value.charAt(0).toUpperCase() + value.slice(1);
-}
-
-function normalizeUri(value: string): string {
-  return value.toLowerCase().trim();
-}
-
-function apiErrorMessage(error: unknown, fallback: string): string {
-  if (!error || typeof error !== 'object') return fallback;
-  const candidate = error as {
-    message?: string;
-    status?: number;
-    statusCode?: number;
-    response?: {
-      status?: number;
-      _data?: {
-        message?: string;
-        statusMessage?: string;
-        statusCode?: number;
-      };
-    };
-    data?: {
-      message?: string;
-      statusMessage?: string;
-      statusCode?: number;
-      data?: { issues?: unknown };
-      issues?: unknown;
-    };
-  };
-  const message =
-    candidate.data?.message ||
-    candidate.data?.statusMessage ||
-    candidate.response?._data?.message ||
-    candidate.response?._data?.statusMessage ||
-    candidate.message ||
-    fallback;
-  const statusCode =
-    candidate.statusCode ??
-    candidate.status ??
-    candidate.data?.statusCode ??
-    candidate.response?._data?.statusCode ??
-    candidate.response?.status;
-  if (statusCode === 409 && /\bcalls?\b/i.test(message)) {
-    return 'Hang up all active calls for this SIP account before changing or removing its TalkToMe mapping, then try again.';
+function phaseDotClass(phase?: string): string {
+  switch (phase) {
+    case 'connected': return 'bg-green-400';
+    case 'starting':
+    case 'stopping':
+    case 'waiting-baresip': return 'bg-yellow-400';
+    case 'degraded': return 'bg-amber-500';
+    case 'failed': return 'bg-red-500';
+    default: return 'bg-gray-500';
   }
-  const rawIssues = candidate.data?.data?.issues ?? candidate.data?.issues;
-  const issues = Array.isArray(rawIssues)
-    ? rawIssues.filter((issue): issue is string => typeof issue === 'string')
-    : [];
-  return issues.length ? `${message}: ${issues.join('; ')}` : message;
 }
 
-onMounted(loadConfig);
+function phaseBadgeClass(phase?: string): string {
+  switch (phase) {
+    case 'connected': return 'bg-green-900/60 text-green-200';
+    case 'starting':
+    case 'stopping': return 'bg-yellow-900/60 text-yellow-200';
+    case 'degraded': return 'bg-amber-900/60 text-amber-200';
+    case 'failed': return 'bg-red-900/60 text-red-200';
+    default: return 'bg-gray-700 text-gray-300';
+  }
+}
 
-watch(
-  () => props.globalStatus?.serverReachable,
-  (reachable, wasReachable) => {
-    if (
-      reachable &&
-      !wasReachable &&
-      featureEnabled.value === true &&
-      server.value === null &&
-      !loading.value
-    ) {
-      loadConfig();
-    }
-  },
-);
+watch(configuredAccounts, syncDrafts);
+
+onMounted(() => {
+  void loadConfig();
+  // TalkToMe config changes arrive by polling; refresh the port overview.
+  refreshTimer = setInterval(() => {
+    if (!busyAccount.value) void refreshServer();
+  }, 5_000);
+});
+
+onBeforeUnmount(() => {
+  if (refreshTimer) clearInterval(refreshTimer);
+});
+
+async function refreshServer() {
+  try {
+    const data = await $fetch<TalktomeBridgeConfigResponse>('/api/talktome-bridge/config');
+    server.value = data.server;
+    apiStatuses.value = data.statuses;
+    apiGlobalStatus.value = data.globalStatus;
+  } catch {
+    // The next manual refresh shows the error.
+  }
+}
 </script>

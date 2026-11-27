@@ -1,16 +1,8 @@
-import {
-  mkdtemp,
-  readFile,
-  readdir,
-  rm,
-  stat,
-  writeFile,
-} from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  TALKTOME_ACCOUNT_DEFAULTS,
   TalktomeBridgeConfigManager,
   TalktomeConfigValidationError,
   normalizeAccountUri,
@@ -25,48 +17,37 @@ async function temporaryConfigPath(): Promise<string> {
   return join(directory, 'bridge.json');
 }
 
+function issuesOf(value: unknown): readonly string[] {
+  try {
+    validateTalktomeBridgeConfig(value);
+  } catch (error) {
+    expect(error).toBeInstanceOf(TalktomeConfigValidationError);
+    return (error as TalktomeConfigValidationError).issues;
+  }
+  throw new Error('expected validation to fail');
+}
+
 afterEach(async () => {
   await Promise.all(
-    temporaryDirectories.splice(0).map((directory) =>
-      rm(directory, { recursive: true, force: true }),
-    ),
+    temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
   );
 });
 
-describe('talktome bridge configuration', () => {
-  it('canonicalizes SIP account keys and fills every account default, including gpi', () => {
-    expect(
-      normalizeAccountUri(
-        'Alice Example <SIP:Alice@Example.COM;Transport=UDP;lr>',
-      ),
-    ).toBe('sip:alice@example.com;lr;transport=udp');
+describe('talktome bridge configuration (version 2)', () => {
+  it('canonicalizes SIP accounts and fills the defaults of an exposed account', () => {
+    expect(normalizeAccountUri('Alice Example <SIP:Alice@Example.COM;Transport=UDP;lr>'))
+      .toBe('sip:alice@example.com;lr;transport=udp');
 
-    const config = validateTalktomeBridgeConfig({
-      accounts: {
-        'Studio@Example.com': {
-          talktomeUserId: 41,
-          target: { type: 'conference', id: 9 },
-        },
-      },
-    });
-
-    expect(config).toEqual({
+    expect(validateTalktomeBridgeConfig({ version: 2, accounts: { 'Studio@Example.com': {} } })).toEqual({
+      version: 2,
       accounts: {
         'sip:studio@example.com': {
-          enabled: TALKTOME_ACCOUNT_DEFAULTS.enabled,
-          key: '41',
-          endpointKind: 'user',
-          talktomeUserId: 41,
-          target: { type: 'conference', id: 9 },
-          ptt: {
-            mode: TALKTOME_ACCOUNT_DEFAULTS.pttMode,
-            thresholdDb: TALKTOME_ACCOUNT_DEFAULTS.thresholdDb,
-            holdMs: TALKTOME_ACCOUNT_DEFAULTS.holdMs,
-            gpi: 1,
-          },
-          tally: {},
-          mixLocalCallers: TALKTOME_ACCOUNT_DEFAULTS.mixLocalCallers,
-          bitrateBps: TALKTOME_ACCOUNT_DEFAULTS.bitrateBps,
+          enabled: false,
+          key: 'studio',
+          label: 'studio',
+          mixLocalCallers: true,
+          bitrateBps: 64_000,
+          gpio: { inputs: [], outputs: [] },
           previousAudioSource: '',
           previousAudioPlayer: '',
         },
@@ -74,309 +55,194 @@ describe('talktome bridge configuration', () => {
     });
   });
 
-  it('accepts feed mappings and tracks duplicate feed IDs separately from users', () => {
+  it('accepts GPIO rules that key talktome ports and drive tally outputs', () => {
     const config = validateTalktomeBridgeConfig({
-      accounts: {
-        'sip:user@example.com': {
-          talktomeUserId: 5,
-          target: { type: 'conference', id: 9 },
-        },
-        'sip:feed@example.com': {
-          endpointKind: 'feed',
-          talktomeFeedId: 5,
-        },
-      },
-    });
-
-    expect(config.accounts['sip:user@example.com']).toMatchObject({
-      endpointKind: 'user',
-      talktomeUserId: 5,
-      target: { type: 'conference', id: 9 },
-    });
-    expect(config.accounts['sip:feed@example.com']).toMatchObject({
-      endpointKind: 'feed',
-      key: 'feed-5',
-      talktomeFeedId: 5,
-      target: null,
-      ptt: {
-        mode: TALKTOME_ACCOUNT_DEFAULTS.pttMode,
-        thresholdDb: TALKTOME_ACCOUNT_DEFAULTS.thresholdDb,
-        holdMs: TALKTOME_ACCOUNT_DEFAULTS.holdMs,
-        gpi: TALKTOME_ACCOUNT_DEFAULTS.gpi,
-      },
-    });
-
-    expect(() =>
-      validateTalktomeBridgeConfig({
-        accounts: {
-          'sip:first@example.com': {
-            endpointKind: 'feed',
-            talktomeFeedId: 7,
-          },
-          'sip:second@example.com': {
-            endpointKind: 'feed',
-            talktomeFeedId: 7,
-          },
-        },
-      }),
-    ).toThrow(TalktomeConfigValidationError);
-
-    try {
-      validateTalktomeBridgeConfig({
-        accounts: {
-          'sip:first@example.com': {
-            endpointKind: 'feed',
-            talktomeFeedId: 7,
-          },
-          'sip:second@example.com': {
-            endpointKind: 'feed',
-            talktomeFeedId: 7,
-          },
-        },
-      });
-    } catch (error) {
-      expect((error as TalktomeConfigValidationError).issues).toEqual(
-        expect.arrayContaining([
-          expect.stringContaining(
-            '.talktomeFeedId duplicates 7 used by sip:first@example.com',
-          ),
-        ]),
-      );
-    }
-  });
-
-  it('rejects malformed mappings, duplicate normalized URIs, invalid gpi, and token fields', () => {
-    const invalid = {
-      bridgeToken: 'must-never-be-persisted',
+      version: 2,
       accounts: {
         'sip:studio@example.com': {
-          enabled: 'yes',
-          key: 'not command safe',
-          talktomeUserId: 0,
-          target: { type: 'feed', id: -1 },
-          ptt: { mode: 'external', gpi: 7, holdMs: -1, thresholdDb: -5 },
-          tally: { activeGpo: 2, liveGpo: 2 },
-          token: 'also-forbidden',
-        },
-        'STUDIO@EXAMPLE.COM': {
-          talktomeUserId: 42,
-          target: { type: 'user', id: 42 },
-        },
-        'sip:dup@example.com': {
-          talktomeUserId: 44,
-          target: { type: 'user', id: 44 },
-        },
-        'DUP@EXAMPLE.COM': {
-          talktomeUserId: 45,
-          target: { type: 'user', id: 45 },
+          enabled: true,
+          label: 'Studio 1',
+          gpio: {
+            inputs: [
+              { gpi: 1, port: 'user-41', action: 'ptt' },
+              { gpi: 2, port: 'user-42', action: 'ptt-tap-lock', talkTo: { kind: 'reply' } },
+              {
+                gpi: 3,
+                port: 'user-42',
+                action: 'latch',
+                talkTo: { kind: 'targets', targets: [{ type: 'conference', id: 9 }, { type: 'conference', id: 9 }] },
+              },
+            ],
+            outputs: [
+              { gpo: 1, port: 'user-41', signal: 'live' },
+              { gpo: 2, port: 'feed-3', signal: 'active' },
+            ],
+          },
         },
       },
-    };
-
-    expect(() => validateTalktomeBridgeConfig(invalid)).toThrow(
-      TalktomeConfigValidationError,
-    );
-    try {
-      validateTalktomeBridgeConfig(invalid);
-    } catch (error) {
-      expect((error as TalktomeConfigValidationError).issues).toEqual(
-        expect.arrayContaining([
-          'root.bridgeToken is not supported',
-          expect.stringContaining('.token is not supported'),
-          expect.stringContaining('.gpi must be an integer from 1 to 6'),
-          expect.stringContaining('duplicate normalized URI'),
-        ]),
-      );
-    }
-
-    for (const uri of [
-      '',
-      'https://example.com',
-      'sip:missing-host@',
-      'sip:user@example.com?subject=not-supported',
-    ]) {
-      expect(() => normalizeAccountUri(uri)).toThrow();
-    }
+    });
+    const gpio = config.accounts['sip:studio@example.com'].gpio;
+    expect(gpio.inputs).toEqual([
+      { gpi: 1, port: 'user-41', action: 'ptt', talkTo: { kind: 'port' } },
+      { gpi: 2, port: 'user-42', action: 'ptt-tap-lock', talkTo: { kind: 'reply' } },
+      { gpi: 3, port: 'user-42', action: 'latch', talkTo: { kind: 'targets', targets: [{ type: 'conference', id: 9 }] } },
+    ]);
+    expect(gpio.outputs).toHaveLength(2);
   });
 
-  it('rejects duplicate context keys and talktome user IDs independently', () => {
-    const invalid = {
+  it('rejects malformed accounts, duplicate keys, GPIO conflicts and token fields', () => {
+    expect(issuesOf({
+      version: 2,
       accounts: {
-        'sip:first@example.com': {
-          key: 'shared',
-          talktomeUserId: 41,
-          target: { type: 'user', id: 41 },
-        },
-        'sip:second@example.com': {
-          key: 'shared',
-          talktomeUserId: 42,
-          target: { type: 'user', id: 42 },
-        },
-        'sip:third@example.com': {
-          key: 'third',
-          talktomeUserId: 41,
-          target: { type: 'user', id: 43 },
+        'sip:a@example.com': { key: 'same' },
+        'sip:b@example.com': { key: 'same' },
+        'sip:A@EXAMPLE.com': {},
+        'sip:c@example.com': {
+          key: 'bad key',
+          label: '',
+          bitrateBps: '64000',
+          enabled: 'true',
+          token: 'secret',
+          gpio: {
+            inputs: [
+              { gpi: 1, port: 'user-1' },
+              { gpi: 1, port: 'user-2' },
+              { gpi: 7, port: 'user-3' },
+              { gpi: 2, port: 'feed-3' },
+              { gpi: 3, port: 'user-4', action: 'toggle' },
+              { gpi: 4, port: 'user-5', talkTo: { kind: 'targets', targets: [] } },
+            ],
+            outputs: [{ gpo: 1, port: 'port-1', signal: 'live' }, { gpo: 2, port: 'user-1', signal: 'talking' }],
+          },
         },
       },
-    };
-
-    try {
-      validateTalktomeBridgeConfig(invalid);
-      throw new Error('Expected duplicate config to be rejected');
-    } catch (error) {
-      expect(error).toBeInstanceOf(TalktomeConfigValidationError);
-      expect((error as TalktomeConfigValidationError).issues).toEqual(
-        expect.arrayContaining([
-          expect.stringContaining(
-            '.key duplicates context key shared used by sip:first@example.com',
-          ),
-          expect.stringContaining(
-            '.talktomeUserId duplicates 41 used by sip:first@example.com',
-          ),
-        ]),
-      );
-    }
+    })).toEqual(expect.arrayContaining([
+      'accounts.sip:b@example.com.key duplicates context key same used by sip:a@example.com',
+      'accounts contains duplicate normalized URI sip:a@example.com',
+      'accounts.sip:c@example.com.token is not supported',
+      'accounts.sip:c@example.com.enabled must be a boolean',
+      expect.stringContaining('accounts.sip:c@example.com.key must be'),
+      'accounts.sip:c@example.com.bitrateBps must be an integer from 6000 to 510000',
+      'accounts.sip:c@example.com.gpio.inputs[1].gpi 1 is already mapped',
+      'accounts.sip:c@example.com.gpio.inputs[2].gpi must be an integer from 1 to 6',
+      'accounts.sip:c@example.com.gpio.inputs[3].port must be a user port; feeds have no talk trigger',
+      'accounts.sip:c@example.com.gpio.inputs[4].action must be ptt, latch or ptt-tap-lock',
+      'accounts.sip:c@example.com.gpio.inputs[5].talkTo.targets must name at least one user or conference',
+      'accounts.sip:c@example.com.gpio.outputs[0].port must be a talktome port id such as user-12',
+      'accounts.sip:c@example.com.gpio.outputs[1].signal must be live or active',
+    ]));
+    expect(issuesOf({ version: 3, accounts: {} })).toEqual(['version must be 2']);
   });
 
-  it('does not coerce numeric strings or booleans during validation', () => {
-    const validMapping = {
+  it('migrates version 1 mappings: GPIO PTT and tally carry over, talktome settings move to Admin', () => {
+    const config = validateTalktomeBridgeConfig({
+      accounts: {
+        'sip:studio@example.com': {
+          enabled: true,
+          key: '41',
+          endpointKind: 'user',
+          talktomeUserId: 41,
+          target: { type: 'conference', id: 9 },
+          targets: [{ type: 'conference', id: 9 }, { type: 'user', id: 7 }],
+          ptt: { mode: 'external', thresholdDb: -45, holdMs: 300, gpi: 4 },
+          tally: { activeGpo: 1, liveGpo: 2 },
+          mixLocalCallers: false,
+          bitrateBps: 96_000,
+          previousAudioSource: 'alsa,in_ch1',
+          previousAudioPlayer: 'alsa,out_ch1',
+        },
+        'sip:feed@example.com': {
+          enabled: false,
+          endpointKind: 'feed',
+          talktomeFeedId: 3,
+          target: null,
+          ptt: { mode: 'audio-level', thresholdDb: -45, holdMs: 300, gpi: 1 },
+          tally: {},
+          mixLocalCallers: true,
+          bitrateBps: 64_000,
+          previousAudioSource: '',
+          previousAudioPlayer: '',
+        },
+      },
+    });
+    expect(config.version).toBe(2);
+    expect(config.accounts['sip:studio@example.com']).toEqual({
       enabled: true,
-      key: 'studio',
-      talktomeUserId: 41,
-      target: { type: 'conference', id: 9 },
-      ptt: { mode: 'external', thresholdDb: -45, holdMs: 300, gpi: 1 },
-      tally: { activeGpo: 2, liveGpo: 3 },
-      mixLocalCallers: true,
-      bitrateBps: 64_000,
-    };
-    const invalidMappings = [
-      { ...validMapping, enabled: 'true' },
-      { ...validMapping, talktomeUserId: '41' },
-      { ...validMapping, talktomeUserId: true },
-      { ...validMapping, target: { type: 'conference', id: '9' } },
-      { ...validMapping, target: { type: 'conference', id: false } },
-      { ...validMapping, ptt: { ...validMapping.ptt, thresholdDb: '-45' } },
-      { ...validMapping, ptt: { ...validMapping.ptt, holdMs: '300' } },
-      { ...validMapping, ptt: { ...validMapping.ptt, gpi: true } },
-      { ...validMapping, tally: { activeGpo: '2', liveGpo: 3 } },
-      { ...validMapping, mixLocalCallers: 'true' },
-      { ...validMapping, bitrateBps: '64000' },
-    ];
-
-    for (const mapping of invalidMappings) {
-      expect(() =>
-        validateTalktomeBridgeConfig({
-          accounts: { 'sip:studio@example.com': mapping },
-        }),
-      ).toThrow(TalktomeConfigValidationError);
-    }
+      key: '41',
+      label: 'studio',
+      mixLocalCallers: false,
+      bitrateBps: 96_000,
+      gpio: {
+        inputs: [{
+          gpi: 4,
+          port: 'user-41',
+          action: 'ptt',
+          talkTo: { kind: 'targets', targets: [{ type: 'conference', id: 9 }, { type: 'user', id: 7 }] },
+        }],
+        outputs: [
+          { gpo: 1, port: 'user-41', signal: 'active' },
+          { gpo: 2, port: 'user-41', signal: 'live' },
+        ],
+      },
+      previousAudioSource: 'alsa,in_ch1',
+      previousAudioPlayer: 'alsa,out_ch1',
+    });
+    expect(config.accounts['sip:feed@example.com'].gpio).toEqual({ inputs: [], outputs: [] });
   });
 
-  it('defaults gpi to one and accepts only integer GPIO inputs 1 through 6', () => {
-    const mapping = {
-      talktomeUserId: 41,
-      target: { type: 'conference', id: 9 },
-    };
-    expect(
-      validateTalktomeBridgeConfig({
-        accounts: { 'sip:studio@example.com': mapping },
-      }).accounts['sip:studio@example.com'].ptt.gpi,
-    ).toBe(1);
-
-    for (const gpi of [1, 6]) {
-      expect(
-        validateTalktomeBridgeConfig({
-          accounts: {
-            'sip:studio@example.com': { ...mapping, ptt: { gpi } },
-          },
-        }).accounts['sip:studio@example.com'].ptt.gpi,
-      ).toBe(gpi);
-    }
-    for (const gpi of [0, 7, 1.5, '1', true, null]) {
-      expect(() =>
-        validateTalktomeBridgeConfig({
-          accounts: {
-            'sip:studio@example.com': { ...mapping, ptt: { gpi } },
-          },
-        }),
-      ).toThrow(/gpi must be an integer from 1 to 6/);
-    }
-  });
-
-  it('loads, serializes concurrent atomic set/remove operations, and persists no token data', async () => {
+  it('persists a migrated version 1 file once and keeps atomic, token-free writes', async () => {
     const configPath = await temporaryConfigPath();
+    await writeFile(configPath, JSON.stringify({
+      accounts: {
+        'sip:studio@example.com': {
+          enabled: true, key: 'studio', talktomeUserId: 41, target: { type: 'conference', id: 9 },
+          ptt: { mode: 'audio-level', thresholdDb: -45, holdMs: 300, gpi: 1 }, tally: {},
+          mixLocalCallers: true, bitrateBps: 64_000, previousAudioSource: '', previousAudioPlayer: '',
+        },
+      },
+    }), 'utf8');
     const manager = new TalktomeBridgeConfigManager(configPath);
-
-    await expect(
-      manager.setAccount('sip:early@example.com', {
-        talktomeUserId: 1,
-        target: { type: 'user', id: 1 },
-      }),
-    ).rejects.toThrow('must be loaded');
-
-    await expect(manager.load()).resolves.toEqual({ accounts: {} });
-    expect(JSON.parse(await readFile(configPath, 'utf8'))).toEqual({ accounts: {} });
+    await expect(manager.setAccount('sip:early@example.com', {})).rejects.toThrow('must be loaded');
+    await manager.load();
+    expect(JSON.parse(await readFile(configPath, 'utf8')).version).toBe(2);
 
     await Promise.all([
+      manager.setAccount('sip:backup@example.com', { enabled: true, key: 'backup', label: 'Backup' }),
       manager.setAccount('Studio@Example.com', {
         enabled: true,
-        talktomeUserId: 41,
-        target: { type: 'conference', id: 9 },
-        ptt: { mode: 'external', gpi: 6 },
-      }),
-      manager.setAccount('sip:backup@example.com', {
-        enabled: true,
-        key: 'backup',
-        talktomeUserId: 42,
-        target: { type: 'user', id: 42 },
+        gpio: { inputs: [{ gpi: 6, port: 'user-41', action: 'latch', talkTo: { kind: 'port' } }] },
       }),
     ]);
-
     expect(manager.getEnabledAccounts().map(([uri]) => uri).sort()).toEqual([
       'sip:backup@example.com',
       'sip:studio@example.com',
     ]);
-    expect(manager.getAccount('STUDIO@example.com')?.ptt).toMatchObject({
-      mode: 'external',
-      gpi: 6,
-    });
+    expect(manager.getAccount('STUDIO@example.com')?.gpio.inputs[0]).toMatchObject({ gpi: 6, action: 'latch' });
 
     const snapshot = manager.getConfig();
     snapshot.accounts['sip:studio@example.com'].key = 'mutated-copy';
-    expect(manager.getAccount('sip:studio@example.com')?.key).toBe('41');
+    expect(manager.getAccount('sip:studio@example.com')?.key).toBe('studio');
 
-    await expect(
-      manager.setAccount(
-        'sip:token@example.com',
-        {
-          talktomeUserId: 43,
-          target: { type: 'user', id: 43 },
-          token: 'forbidden',
-        } as never,
-      ),
-    ).rejects.toThrow('.token is not supported');
-
+    await expect(manager.setAccount('sip:token@example.com', { token: 'forbidden' } as never))
+      .rejects.toThrow('.token is not supported');
     await expect(manager.removeAccount('backup@example.com')).resolves.toBe(true);
     await expect(manager.removeAccount('backup@example.com')).resolves.toBe(false);
 
     const persistedText = await readFile(configPath, 'utf8');
-    const persisted = JSON.parse(persistedText) as {
-      accounts: Record<string, Record<string, unknown>>;
-    };
-    expect(Object.keys(persisted.accounts)).toEqual(['sip:studio@example.com']);
-    expect(persisted.accounts['sip:studio@example.com'].ptt).toMatchObject({ gpi: 6 });
+    expect(Object.keys(JSON.parse(persistedText).accounts)).toEqual(['sip:studio@example.com']);
     expect(persistedText.toLowerCase()).not.toContain('token');
     expect((await stat(configPath)).mode & 0o777).toBe(0o600);
-    expect((await readdir(join(configPath, '..'))).filter((name) => name.endsWith('.tmp')))
-      .toEqual([]);
+    expect((await readdir(join(configPath, '..'))).filter((name) => name.endsWith('.tmp'))).toEqual([]);
   });
 
-  it('validates existing files without replacing invalid JSON', async () => {
-    const configPath = await temporaryConfigPath();
-    await writeFile(configPath, '{"accounts":', 'utf8');
-    const manager = new TalktomeBridgeConfigManager(configPath);
+  it('creates an empty version 2 file and never replaces invalid JSON', async () => {
+    const fresh = await temporaryConfigPath();
+    await expect(new TalktomeBridgeConfigManager(fresh).load()).resolves.toEqual({ version: 2, accounts: {} });
+    expect(JSON.parse(await readFile(fresh, 'utf8'))).toEqual({ version: 2, accounts: {} });
 
-    await expect(manager.load()).rejects.toThrow('file is not valid JSON');
-    expect(await readFile(configPath, 'utf8')).toBe('{"accounts":');
+    const broken = await temporaryConfigPath();
+    await writeFile(broken, '{"accounts":', 'utf8');
+    await expect(new TalktomeBridgeConfigManager(broken).load()).rejects.toThrow('file is not valid JSON');
+    expect(await readFile(broken, 'utf8')).toBe('{"accounts":');
   });
 });
