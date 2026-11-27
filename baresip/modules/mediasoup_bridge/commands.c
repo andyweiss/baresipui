@@ -10,7 +10,7 @@
 
 
 enum {
-	MS_MAX_ARGS = 6,
+	MS_MAX_ARGS = 8,
 	MS_PARAM_SIZE = 1024,
 };
 
@@ -206,6 +206,115 @@ static int cmd_ctx_config(struct re_printf *pf, void *arg)
 }
 
 
+static int parse_channel(const char *value, uint8_t *channel)
+{
+	uint32_t number;
+
+	if (parse_u32(value, &number) || number > MS_CHANNELS)
+		return EINVAL;
+
+	*channel = (uint8_t)number;
+	return 0;
+}
+
+
+static const char *lane_error_reason(int err, const char *fallback)
+{
+	return err == ENOENT ? "lane-not-found" : fallback;
+}
+
+
+/*
+ * ms_lane_open <key> <lane> <inLeft> <inRight> <outLeft> <outRight>
+ *              [bitrate]
+ * Channels are 1 or 2 (0 0 = none); left == right is mono.
+ */
+static int cmd_lane_open(struct re_printf *pf, void *arg)
+{
+	struct command_params params;
+	struct ms_context *ctx = NULL;
+	uint8_t in_left = 0, in_right = 0, out_left = 0, out_right = 0;
+	uint32_t bitrate = 0;
+	bool created = false;
+	bool changed = false;
+	int err;
+
+	err = parse_params(&params, arg, 6, 7);
+	if (err)
+		return command_error(pf, "", "invalid-parameters", err);
+
+	err  = parse_channel(params.argv[2], &in_left);
+	err |= parse_channel(params.argv[3], &in_right);
+	err |= parse_channel(params.argv[4], &out_left);
+	err |= parse_channel(params.argv[5], &out_right);
+	if (err)
+		return command_error(pf, params.argv[0], "invalid-channels",
+				     EINVAL);
+
+	if (params.argc == 7 &&
+	    (parse_u32(params.argv[6], &bitrate) ||
+	     bitrate < MS_BITRATE_MIN || bitrate > MS_BITRATE_MAX))
+		return command_error(pf, params.argv[0], "invalid-bitrate",
+				     EINVAL);
+
+	err = command_context(&ctx, pf, params.argv[0]);
+	if (err)
+		return err;
+
+	err = ms_lane_open(ctx, params.argv[1], in_left, in_right, out_left,
+			   out_right, (int)bitrate, &created, &changed);
+	if (err) {
+		mem_deref(ctx);
+		return command_error(pf, params.argv[0],
+				     err == ENOSPC ? "too-many-lanes"
+						   : "lane-open-failed", err);
+	}
+
+	err = re_hprintf(pf,
+			 "{\"key\":\"%s\",\"lane\":\"%s\","
+			 "\"input\":[%u,%u],\"output\":[%u,%u],"
+			 "\"created\":%s,\"changed\":%s}",
+			 ctx->key, params.argv[1], in_left, in_right,
+			 out_left, out_right, created ? "true" : "false",
+			 changed ? "true" : "false");
+	mem_deref(ctx);
+	return err;
+}
+
+
+/* ms_lane_close <key> <lane> */
+static int cmd_lane_close(struct re_printf *pf, void *arg)
+{
+	struct command_params params;
+	struct ms_context *ctx = NULL;
+	bool changed = false;
+	int err;
+
+	err = parse_params(&params, arg, 2, 2);
+	if (err)
+		return command_error(pf, "", "invalid-parameters", err);
+
+	err = command_context(&ctx, pf, params.argv[0]);
+	if (err)
+		return err;
+
+	err = ms_lane_close(ctx, params.argv[1], &changed);
+	if (err) {
+		mem_deref(ctx);
+		return command_error(pf, params.argv[0], "lane-close-failed",
+				     err);
+	}
+
+	err = re_hprintf(pf,
+			 "{\"key\":\"%s\",\"lane\":\"%s\","
+			 "\"state\":\"closed\",\"changed\":%s}",
+			 ctx->key, params.argv[1], changed ? "true" : "false");
+	mem_deref(ctx);
+	return err;
+}
+
+
+/* ms_bridge_tx <key> <lane> <ip> <port> <pt> <ssrc> */
 static int cmd_bridge_tx(struct re_printf *pf, void *arg)
 {
 	struct command_params params;
@@ -214,18 +323,19 @@ static int cmd_bridge_tx(struct re_printf *pf, void *arg)
 	uint32_t port = 0;
 	uint32_t pt = 0;
 	uint32_t ssrc = 0;
-	bool changed;
+	uint16_t local_port = 0;
+	bool changed = false;
 	int err;
 
-	err = parse_params(&params, arg, 5, 5);
+	err = parse_params(&params, arg, 6, 6);
 	if (err)
 		return command_error(pf, "", "invalid-parameters", err);
 
-	err  = parse_u32(params.argv[2], &port);
-	err |= parse_u32(params.argv[3], &pt);
-	err |= parse_u32(params.argv[4], &ssrc);
+	err  = parse_u32(params.argv[3], &port);
+	err |= parse_u32(params.argv[4], &pt);
+	err |= parse_u32(params.argv[5], &ssrc);
 	if (err || !port || port > UINT16_MAX || pt > 127 || !ssrc ||
-	    parse_remote(&remote, params.argv[1], params.argv[2]))
+	    parse_remote(&remote, params.argv[2], params.argv[3]))
 		return command_error(pf, params.argv[0],
 				     "invalid-tx-endpoint", EINVAL);
 
@@ -233,39 +343,43 @@ static int cmd_bridge_tx(struct re_printf *pf, void *arg)
 	if (err)
 		return err;
 
-	err = ms_tx_configure(ctx, &remote, (uint8_t)pt, ssrc, &changed);
+	err = ms_tx_configure(ctx, params.argv[1], &remote, (uint8_t)pt,
+			      ssrc, &changed, &local_port);
 	if (err) {
 		mem_deref(ctx);
 		return command_error(pf, params.argv[0],
-				     "tx-configure-failed", err);
+				     lane_error_reason(err,
+						       "tx-configure-failed"),
+				     err);
 	}
 
 	err = re_hprintf(pf,
-			 "{\"key\":\"%s\",\"tx\":\"configured\","
-			 "\"changed\":%s,\"localPort\":%u,"
-			 "\"payloadType\":%u,\"ssrc\":%u}",
-			 ctx->key, changed ? "true" : "false",
-			 ctx->tx_local_port, ctx->tx_pt, ctx->tx_ssrc);
+			 "{\"key\":\"%s\",\"lane\":\"%s\","
+			 "\"tx\":\"configured\",\"changed\":%s,"
+			 "\"localPort\":%u,\"payloadType\":%u,\"ssrc\":%u}",
+			 ctx->key, params.argv[1], changed ? "true" : "false",
+			 local_port, pt, ssrc);
 	mem_deref(ctx);
 	return err;
 }
 
 
+/* ms_bridge_tx_mute <key> <lane> on|off */
 static int cmd_bridge_tx_mute(struct re_printf *pf, void *arg)
 {
 	struct command_params params;
 	struct ms_context *ctx = NULL;
 	bool mute;
-	bool changed;
+	bool changed = false;
 	int err;
 
-	err = parse_params(&params, arg, 2, 2);
+	err = parse_params(&params, arg, 3, 3);
 	if (err)
 		return command_error(pf, "", "invalid-parameters", err);
 
-	if (!str_cmp(params.argv[1], "on"))
+	if (!str_cmp(params.argv[2], "on"))
 		mute = true;
-	else if (!str_cmp(params.argv[1], "off"))
+	else if (!str_cmp(params.argv[2], "off"))
 		mute = false;
 	else
 		return command_error(pf, params.argv[0],
@@ -275,21 +389,25 @@ static int cmd_bridge_tx_mute(struct re_printf *pf, void *arg)
 	if (err)
 		return err;
 
-	err = ms_tx_set_mute(ctx, mute, &changed);
+	err = ms_tx_set_mute(ctx, params.argv[1], mute, &changed);
 	if (err) {
 		mem_deref(ctx);
-		return command_error(pf, params.argv[0], "mute-failed", err);
+		return command_error(pf, params.argv[0],
+				     lane_error_reason(err, "mute-failed"),
+				     err);
 	}
 
 	err = re_hprintf(pf,
-			 "{\"key\":\"%s\",\"muted\":%s,\"changed\":%s}",
-			 ctx->key, mute ? "true" : "false",
+			 "{\"key\":\"%s\",\"lane\":\"%s\","
+			 "\"muted\":%s,\"changed\":%s}",
+			 ctx->key, params.argv[1], mute ? "true" : "false",
 			 changed ? "true" : "false");
 	mem_deref(ctx);
 	return err;
 }
 
 
+/* ms_src_reserve <key> <lane> <sourceId> */
 static int cmd_src_reserve(struct re_printf *pf, void *arg)
 {
 	struct command_params params;
@@ -298,7 +416,7 @@ static int cmd_src_reserve(struct re_printf *pf, void *arg)
 	bool created;
 	int err;
 
-	err = parse_params(&params, arg, 2, 2);
+	err = parse_params(&params, arg, 3, 3);
 	if (err)
 		return command_error(pf, "", "invalid-parameters", err);
 
@@ -306,19 +424,24 @@ static int cmd_src_reserve(struct re_printf *pf, void *arg)
 	if (err)
 		return err;
 
-	err = ms_source_reserve(ctx, params.argv[1], &src, &created);
+	err = ms_source_reserve(ctx, params.argv[1], params.argv[2], &src,
+				&created);
 	if (err) {
-		const char *reason = err == ENOSPC ? "port-range-exhausted"
-						  : "source-reserve-failed";
+		const char *reason =
+			err == ENOSPC ? "port-range-exhausted" :
+			err == ENOENT ? "lane-not-found" :
+			err == EEXIST ? "source-on-other-lane" :
+					"source-reserve-failed";
 		mem_deref(ctx);
 		return command_error(pf, params.argv[0], reason, err);
 	}
 
 	err = re_hprintf(pf,
-			 "{\"key\":\"%s\",\"producerId\":\"%s\","
+			 "{\"key\":\"%s\",\"lane\":\"%s\","
+			 "\"producerId\":\"%s\","
 			 "\"localRecvPort\":%u,\"created\":%s}",
-			 ctx->key, src->producer_id, src->local_port,
-			 created ? "true" : "false");
+			 ctx->key, src->lane_id, src->producer_id,
+			 src->local_port, created ? "true" : "false");
 	mem_deref(src);
 	mem_deref(ctx);
 	return err;
@@ -417,20 +540,20 @@ static int cmd_bridge_delsrc(struct re_printf *pf, void *arg)
 }
 
 
-/* ms_ctx_gain <key> <permille 0..100000>: port input gain toward talktome */
-static int cmd_ctx_gain(struct re_printf *pf, void *arg)
+/* ms_lane_gain <key> <lane> <permille 0..100000>: input gain toward talktome */
+static int cmd_lane_gain(struct re_printf *pf, void *arg)
 {
 	struct command_params params;
 	struct ms_context *ctx = NULL;
 	uint32_t permille;
-	bool changed;
+	bool changed = false;
 	int err;
 
-	err = parse_params(&params, arg, 2, 2);
+	err = parse_params(&params, arg, 3, 3);
 	if (err)
 		return command_error(pf, "", "invalid-parameters", err);
 
-	err = parse_u32(params.argv[1], &permille);
+	err = parse_u32(params.argv[2], &permille);
 	if (err || permille > MS_GAIN_MAX)
 		return command_error(pf, params.argv[0], "invalid-gain",
 				     EINVAL);
@@ -439,16 +562,59 @@ static int cmd_ctx_gain(struct re_printf *pf, void *arg)
 	if (err)
 		return err;
 
-	err = ms_tx_set_gain(ctx, permille, &changed);
+	err = ms_tx_set_gain(ctx, params.argv[1], permille, &changed);
 	if (err) {
 		mem_deref(ctx);
-		return command_error(pf, params.argv[0], "gain-failed", err);
+		return command_error(pf, params.argv[0],
+				     lane_error_reason(err, "gain-failed"),
+				     err);
 	}
 
 	err = re_hprintf(pf,
-			 "{\"key\":\"%s\",\"txGainPermille\":%u,"
-			 "\"changed\":%s}",
-			 ctx->key, permille, changed ? "true" : "false");
+			 "{\"key\":\"%s\",\"lane\":\"%s\","
+			 "\"txGainPermille\":%u,\"changed\":%s}",
+			 ctx->key, params.argv[1], permille,
+			 changed ? "true" : "false");
+	mem_deref(ctx);
+	return err;
+}
+
+
+/* ms_lane_tone <key> <lane> <0|400|1000> */
+static int cmd_lane_tone(struct re_printf *pf, void *arg)
+{
+	struct command_params params;
+	struct ms_context *ctx = NULL;
+	uint32_t hz;
+	bool changed = false;
+	int err;
+
+	err = parse_params(&params, arg, 3, 3);
+	if (err)
+		return command_error(pf, "", "invalid-parameters", err);
+
+	err = parse_u32(params.argv[2], &hz);
+	if (err || (hz != 0 && hz != 400 && hz != 1000))
+		return command_error(pf, params.argv[0], "invalid-tone",
+				     EINVAL);
+
+	err = command_context(&ctx, pf, params.argv[0]);
+	if (err)
+		return err;
+
+	err = ms_tx_set_tone(ctx, params.argv[1], hz, &changed);
+	if (err) {
+		mem_deref(ctx);
+		return command_error(pf, params.argv[0],
+				     lane_error_reason(err, "tone-failed"),
+				     err);
+	}
+
+	err = re_hprintf(pf,
+			 "{\"key\":\"%s\",\"lane\":\"%s\","
+			 "\"toneHz\":%u,\"changed\":%s}",
+			 ctx->key, params.argv[1], hz,
+			 changed ? "true" : "false");
 	mem_deref(ctx);
 	return err;
 }
@@ -509,14 +675,16 @@ static int print_source_stat(struct re_printf *pf,
 
 	return re_hprintf(
 		pf,
-		"{\"producerId\":\"%s\",\"state\":\"%s\","
+		"{\"producerId\":\"%s\",\"lane\":\"%s\","
+		"\"state\":\"%s\","
 		"\"localRecvPort\":%u,\"remoteIp\":\"%s\","
 		"\"remotePort\":%u,\"payloadType\":%u,\"ssrc\":%u,"
 		"\"latchedSsrc\":%u,\"rxPackets\":%llu,\"rxBytes\":%llu,"
 		"\"rxInvalid\":%llu,\"rxLost\":%llu,\"plcFrames\":%llu,"
 		"\"decodeErrors\":%llu,\"jbufDepth\":%u,"
 		"\"jbufDelayMs\":%u,\"levelDbfs\":%.1f,\"gainPermille\":%u}",
-		src->producer_id, src->active ? "active" : "reserved",
+		src->producer_id, src->lane_id,
+		src->active ? "active" : "reserved",
 		src->local_port, remote,
 		src->active ? sa_port(&src->remote) : 0,
 		src->active ? src->pt : 0, src->expected_ssrc,
@@ -531,12 +699,40 @@ static int print_source_stat(struct re_printf *pf,
 }
 
 
+static int print_lane_stat(struct re_printf *pf, const struct ms_lane *lane)
+{
+	char remote[64] = "";
+
+	if (lane->tx_ready)
+		(void)sa_ntop(&lane->tx_remote, remote, sizeof(remote));
+
+	return re_hprintf(
+		pf,
+		"{\"lane\":\"%s\",\"input\":[%u,%u],\"output\":[%u,%u],"
+		"\"channels\":%d,\"bitrateBps\":%d,\"toneHz\":%u,"
+		"\"tx\":{\"configured\":%s,\"muted\":%s,"
+		"\"localPort\":%u,\"remoteIp\":\"%s\",\"remotePort\":%u,"
+		"\"payloadType\":%u,\"ssrc\":%u,\"packets\":%llu,"
+		"\"bytes\":%llu,\"errors\":%llu,\"levelDbfs\":%.1f,"
+		"\"peakDbfs\":%.1f,\"gainPermille\":%u}}",
+		lane->id, lane->in_left, lane->in_right, lane->out_left,
+		lane->out_right, lane->enc_channels, lane->bitrate_bps,
+		lane->tone_hz, lane->tx_ready ? "true" : "false",
+		lane->tx_muted ? "true" : "false", lane->tx_local_port,
+		remote, lane->tx_ready ? sa_port(&lane->tx_remote) : 0,
+		lane->tx_ready ? lane->tx_pt : 0, lane->tx_ssrc,
+		(unsigned long long)lane->tx_packets,
+		(unsigned long long)lane->tx_bytes,
+		(unsigned long long)lane->tx_errors, lane->tx_level_dbfs,
+		lane->tx_peak_dbfs, (unsigned)lane->tx_gain_permille);
+}
+
+
 static int cmd_bridge_stat(struct re_printf *pf, void *arg)
 {
 	struct command_params params;
 	struct ms_context *ctx = NULL;
 	struct le *le;
-	char remote[64] = "";
 	size_t source_count;
 	size_t call_count;
 	size_t ports_used;
@@ -554,37 +750,33 @@ static int cmd_bridge_stat(struct re_printf *pf, void *arg)
 	mtx_lock(ctx->mutex);
 	source_count = list_count(&ctx->sources);
 	call_count = list_count(&ctx->callers);
-	if (ctx->tx_ready)
-		(void)sa_ntop(&ctx->tx_remote, remote, sizeof(remote));
 	ports_used = ms_port_pool_used();
 
 	err = re_hprintf(
 		pf,
 		"{\"key\":\"%s\",\"state\":\"open\",\"calls\":%zu,"
 		"\"mixMode\":\"%s\",\"mixLocalCallers\":%s,"
-		"\"bitrateBps\":%d,"
-		"\"tx\":{\"configured\":%s,\"muted\":%s,"
-		"\"localPort\":%u,\"remoteIp\":\"%s\",\"remotePort\":%u,"
-		"\"payloadType\":%u,\"ssrc\":%u,\"packets\":%llu,"
-		"\"bytes\":%llu,\"errors\":%llu,\"levelDbfs\":%.1f,"
-		"\"gainPermille\":%u},"
-		"\"rxSourceCount\":%zu,"
+		"\"bitrateBps\":%d,\"rxSourceCount\":%zu,"
 		"\"ports\":{\"inUse\":%zu,\"capacity\":%zu,"
 		"\"purpose\":\"remote-receive\","
-		"\"txConsumesPool\":false},\"sources\":[",
+		"\"txConsumesPool\":false},\"lanes\":[",
 		ctx->key, call_count,
 		ctx->mix_local_callers ? "party-line" : "isolated",
 		ctx->mix_local_callers ? "true" : "false",
-		ctx->bitrate_bps, ctx->tx_ready ? "true" : "false",
-		ctx->tx_muted ? "true" : "false", ctx->tx_local_port, remote,
-		ctx->tx_ready ? sa_port(&ctx->tx_remote) : 0,
-		ctx->tx_ready ? ctx->tx_pt : 0, ctx->tx_ssrc,
-		(unsigned long long)ctx->tx_packets,
-		(unsigned long long)ctx->tx_bytes,
-		(unsigned long long)ctx->tx_errors, ctx->tx_level_dbfs,
-		(unsigned)ctx->tx_gain_permille,
-		source_count, ports_used, ms_port_pool.count);
+		ctx->bitrate_bps, source_count, ports_used,
+		ms_port_pool.count);
 
+	for (le = ctx->lanes.head; !err && le; le = le->next) {
+		if (!first)
+			err = re_hprintf(pf, ",");
+		first = false;
+		if (!err)
+			err = print_lane_stat(pf, le->data);
+	}
+	if (!err)
+		err = re_hprintf(pf, "],\"sources\":[");
+
+	first = true;
 	for (le = ctx->sources.head; !err && le; le = le->next) {
 		if (!first)
 			err = re_hprintf(pf, ",");
@@ -608,11 +800,19 @@ static const struct cmd commandv[] = {
 	 cmd_ctx_close},
 	{"ms_ctx_config", 0, CMD_PRM, "Configure mediasoup bridge context",
 	 cmd_ctx_config},
-	{"ms_bridge_tx", 0, CMD_PRM, "Configure mediasoup RTP transmit",
+	{"ms_lane_open", 0, CMD_PRM, "Open or reconfigure a bridge port lane",
+	 cmd_lane_open},
+	{"ms_lane_close", 0, CMD_PRM, "Close a bridge port lane",
+	 cmd_lane_close},
+	{"ms_bridge_tx", 0, CMD_PRM, "Configure a lane's RTP transmit",
 	 cmd_bridge_tx},
-	{"ms_bridge_tx_mute", 0, CMD_PRM, "Mute mediasoup RTP transmit",
+	{"ms_bridge_tx_mute", 0, CMD_PRM, "Mute a lane's RTP transmit",
 	 cmd_bridge_tx_mute},
-	{"ms_src_reserve", 0, CMD_PRM, "Reserve a mediasoup RTP receive port",
+	{"ms_lane_gain", 0, CMD_PRM, "Set a lane's transmit (input) gain",
+	 cmd_lane_gain},
+	{"ms_lane_tone", 0, CMD_PRM, "Set a lane's test tone",
+	 cmd_lane_tone},
+	{"ms_src_reserve", 0, CMD_PRM, "Reserve a lane RTP receive port",
 	 cmd_src_reserve},
 	{"ms_bridge_addsrc", 0, CMD_PRM, "Activate a mediasoup RTP source",
 	 cmd_bridge_addsrc},
@@ -620,8 +820,6 @@ static const struct cmd commandv[] = {
 	 cmd_bridge_delsrc},
 	{"ms_src_gain", 0, CMD_PRM, "Set a mediasoup RTP source playout gain",
 	 cmd_src_gain},
-	{"ms_ctx_gain", 0, CMD_PRM, "Set mediasoup transmit (input) gain",
-	 cmd_ctx_gain},
 	{"ms_bridge_stat", 0, CMD_PRM, "Show mediasoup bridge statistics",
 	 cmd_bridge_stat},
 };

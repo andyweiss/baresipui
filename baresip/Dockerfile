@@ -6,7 +6,7 @@
 # ============================================================
 FROM debian:trixie-slim AS libre-builder
 
-ARG RE_VERSION=main
+ARG RE_VERSION=v4.13.0
 ARG DEBIAN_FRONTEND=noninteractive
 
 WORKDIR /root/
@@ -54,7 +54,7 @@ RUN cmake -B build \
 # ============================================================
 FROM libre-builder AS baresip-builder
 
-ARG BARESIP_VERSION=main
+ARG BARESIP_VERSION=v4.13.0
 ARG DEBIAN_FRONTEND=noninteractive
 
 # fdk-aac (needed for the "aac" module) lives in Debian's non-free component,
