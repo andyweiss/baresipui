@@ -629,17 +629,16 @@ function normalizeTalkTo(
   at: string,
   issues: string[],
 ): TalktomeGpioTalkTo | undefined {
-  if (value === undefined || value === null) return { kind: 'port' };
   if (!isRecord(value)) {
-    issues.push(`${at} must be an object`);
+    issues.push(`${at} must name targets or reply`);
     return undefined;
   }
-  if (value.kind === 'port' || value.kind === 'reply') {
+  if (value.kind === 'reply') {
     rejectUnknownKeys(value, ['kind'], at, issues);
     return { kind: value.kind };
   }
   if (value.kind !== 'targets') {
-    issues.push(`${at}.kind must be port, reply or targets`);
+    issues.push(`${at}.kind must be reply or targets`);
     return undefined;
   }
   rejectUnknownKeys(value, ['kind', 'targets'], at, issues);
@@ -713,17 +712,13 @@ function migrateLegacyMapping(
   const ptt = isRecord(value.ptt) ? value.ptt : {};
   const tally = isRecord(value.tally) ? value.tally : {};
   if (port?.startsWith('user-') && ptt.mode === 'external') {
+    // A version 1 user mapping always had a target; without one, no rule.
     const gpi = gpioIndex(ptt.gpi) ?? 1;
     const group = Array.isArray(value.targets) && value.targets.length
       ? value.targets
       : value.target ? [value.target] : [];
     const targets = group.map(normalizeTarget).filter((t): t is TalktomeTarget => Boolean(t));
-    inputs.push({
-      gpi,
-      port,
-      action: 'ptt',
-      talkTo: targets.length ? { kind: 'targets', targets } : { kind: 'port' },
-    });
+    if (targets.length) inputs.push({ gpi, port, action: 'ptt', talkTo: { kind: 'targets', targets } });
   }
   if (port?.startsWith('user-')) {
     const activeGpo = gpioIndex(tally.activeGpo);

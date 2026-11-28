@@ -234,7 +234,7 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
   it('a GPIO tap latches talk, the next press releases it (tap to lock)', async () => {
     const mapping = makeMapping({
       gpio: {
-        inputs: [{ gpi: 1, port: 'user-41', action: 'ptt-tap-lock', talkTo: { kind: 'port' } }],
+        inputs: [{ gpi: 1, port: 'user-41', action: 'ptt-tap-lock', talkTo: { kind: 'targets', targets: [{ type: 'conference', id: 9 }] } }],
         outputs: [],
       },
     });
@@ -254,9 +254,34 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
     expect(orchestrator.getStatus(ACCOUNT_URI)!.ports[0]).toMatchObject({ pttLive: false, pttLocked: false });
   });
 
+  it('a GPIO Reply rule talks to the last caller and does nothing without one', async () => {
+    const mapping = makeMapping({
+      gpio: { inputs: [{ gpi: 1, port: 'user-41', action: 'ptt', talkTo: { kind: 'reply' } }], outputs: [] },
+    });
+    const { harness, orchestrator } = setup([makeUserPort({ userId: 41, mode: 'external', targets: [] })], mapping);
+    await orchestrator.initialize();
+    await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+    await harness.waitForStream('session-user-41');
+
+    await orchestrator.gpioInput(ACCOUNT_URI, 'call-1', 1, true);
+    expect(harness.api.resumeProducer).not.toHaveBeenCalled();
+    expect(orchestrator.getStatus(ACCOUNT_URI)!.ports[0].lastError).toMatch(/No talk target/);
+    await orchestrator.gpioInput(ACCOUNT_URI, 'call-1', 1, false);
+
+    harness.emitEvent('session-user-41', {
+      id: 'r1', event: 'incoming-talk-state', at: 'now',
+      payload: { state: { addressedNow: [], replyTarget: { targetType: 'user', targetId: 77, replyTargetType: 'user', replyTargetId: 77, at: 1 } } },
+    });
+    await settleAsync();
+    await orchestrator.gpioInput(ACCOUNT_URI, 'call-1', 1, true);
+    expect(harness.api.setTalkState).toHaveBeenLastCalledWith('session-user-41', {
+      talking: true, targets: [{ type: 'user', id: 77 }], lockActive: false,
+    });
+  });
+
   it('a held GPIO ends with the call that pressed it', async () => {
     const mapping = makeMapping({
-      gpio: { inputs: [{ gpi: 1, port: 'user-41', action: 'ptt', talkTo: { kind: 'port' } }], outputs: [] },
+      gpio: { inputs: [{ gpi: 1, port: 'user-41', action: 'ptt', talkTo: { kind: 'targets', targets: [{ type: 'conference', id: 9 }] } }], outputs: [] },
     });
     const { orchestrator } = setup([makeUserPort({ userId: 41 })], mapping);
     await orchestrator.initialize();

@@ -44,13 +44,10 @@ export const TALKTOME_GPIO_COUNT = 6;
 export type TalktomeGpioAction = 'ptt' | 'latch' | 'ptt-tap-lock';
 
 /**
- * Where a GPIO talks to. `port` uses the talk group set in talktome Admin
- * for that port (only kept for audio-level/always-on ports, talktome hides
- * it in External mode); `reply` answers the last caller; `targets` names
- * users/conferences explicitly.
+ * Where a GPIO talks to: `reply` answers the last caller, `targets` names
+ * users and conferences explicitly.
  */
 export type TalktomeGpioTalkTo =
-  | { kind: 'port' }
   | { kind: 'reply' }
   | { kind: 'targets'; targets: TalktomeTarget[] };
 

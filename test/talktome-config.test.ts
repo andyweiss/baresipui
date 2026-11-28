@@ -64,7 +64,7 @@ describe('talktome bridge configuration (version 2)', () => {
           label: 'Studio 1',
           gpio: {
             inputs: [
-              { gpi: 1, port: 'user-41', action: 'ptt' },
+              { gpi: 1, port: 'user-41', action: 'ptt', talkTo: { kind: 'targets', targets: [{ type: 'user', id: 7 }] } },
               { gpi: 2, port: 'user-42', action: 'ptt-tap-lock', talkTo: { kind: 'reply' } },
               {
                 gpi: 3,
@@ -83,7 +83,7 @@ describe('talktome bridge configuration (version 2)', () => {
     });
     const gpio = config.accounts['sip:studio@example.com'].gpio;
     expect(gpio.inputs).toEqual([
-      { gpi: 1, port: 'user-41', action: 'ptt', talkTo: { kind: 'port' } },
+      { gpi: 1, port: 'user-41', action: 'ptt', talkTo: { kind: 'targets', targets: [{ type: 'user', id: 7 }] } },
       { gpi: 2, port: 'user-42', action: 'ptt-tap-lock', talkTo: { kind: 'reply' } },
       { gpi: 3, port: 'user-42', action: 'latch', talkTo: { kind: 'targets', targets: [{ type: 'conference', id: 9 }] } },
     ]);
@@ -105,12 +105,14 @@ describe('talktome bridge configuration (version 2)', () => {
           token: 'secret',
           gpio: {
             inputs: [
-              { gpi: 1, port: 'user-1' },
-              { gpi: 1, port: 'user-2' },
-              { gpi: 7, port: 'user-3' },
-              { gpi: 2, port: 'feed-3' },
-              { gpi: 3, port: 'user-4', action: 'toggle' },
+              { gpi: 1, port: 'user-1', talkTo: { kind: 'reply' } },
+              { gpi: 1, port: 'user-2', talkTo: { kind: 'reply' } },
+              { gpi: 7, port: 'user-3', talkTo: { kind: 'reply' } },
+              { gpi: 2, port: 'feed-3', talkTo: { kind: 'reply' } },
+              { gpi: 3, port: 'user-4', action: 'toggle', talkTo: { kind: 'reply' } },
               { gpi: 4, port: 'user-5', talkTo: { kind: 'targets', targets: [] } },
+              { gpi: 5, port: 'user-6' },
+              { gpi: 6, port: 'user-7', talkTo: { kind: 'port' } },
             ],
             outputs: [{ gpo: 1, port: 'port-1', signal: 'live' }, { gpo: 2, port: 'user-1', signal: 'talking' }],
           },
@@ -128,6 +130,8 @@ describe('talktome bridge configuration (version 2)', () => {
       'accounts.sip:c@example.com.gpio.inputs[3].port must be a user port; feeds have no talk trigger',
       'accounts.sip:c@example.com.gpio.inputs[4].action must be ptt, latch or ptt-tap-lock',
       'accounts.sip:c@example.com.gpio.inputs[5].talkTo.targets must name at least one user or conference',
+      'accounts.sip:c@example.com.gpio.inputs[6].talkTo must name targets or reply',
+      'accounts.sip:c@example.com.gpio.inputs[7].talkTo.kind must be reply or targets',
       'accounts.sip:c@example.com.gpio.outputs[0].port must be a talktome port id such as user-12',
       'accounts.sip:c@example.com.gpio.outputs[1].signal must be live or active',
     ]));
@@ -210,7 +214,7 @@ describe('talktome bridge configuration (version 2)', () => {
       manager.setAccount('sip:backup@example.com', { enabled: true, key: 'backup', label: 'Backup' }),
       manager.setAccount('Studio@Example.com', {
         enabled: true,
-        gpio: { inputs: [{ gpi: 6, port: 'user-41', action: 'latch', talkTo: { kind: 'port' } }] },
+        gpio: { inputs: [{ gpi: 6, port: 'user-41', action: 'latch', talkTo: { kind: 'reply' } }] },
       }),
     ]);
     expect(manager.getEnabledAccounts().map(([uri]) => uri).sort()).toEqual([

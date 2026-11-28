@@ -1291,9 +1291,7 @@ export class TalktomeBridgeOrchestrator {
     if (port.port.kind !== 'user') return;
     const selection: TalkSelection = rule.talkTo.kind === 'targets'
       ? { kind: 'targets', targets: rule.talkTo.targets.map((target) => ({ ...target })) }
-      : rule.talkTo.kind === 'reply'
-        ? { kind: 'reply' }
-        : { kind: 'group' };
+      : { kind: 'reply' };
     const momentary = `gpio:${rule.gpi}:${callId}`;
     const latch = `gpio:${rule.gpi}`;
     switch (rule.action) {
@@ -1576,7 +1574,7 @@ export class TalktomeBridgeOrchestrator {
     const targets = this.talkTargets(port);
     const wanted = port.talk.size + port.locks.size > 0;
     port.warning = wanted && !targets.length
-      ? 'No talk target: set one in talktome Admin or in the GPIO rule'
+      ? 'No talk target: set one in talktome Admin, or no caller to reply to'
       : undefined;
     const desired = wanted && targets.length > 0;
     const lockActive = port.locks.size > 0;

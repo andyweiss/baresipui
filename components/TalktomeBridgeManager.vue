@@ -152,8 +152,16 @@
                         <span class="rounded px-1.5 py-0.5 text-xs" :class="phaseBadgeClass(portStatus(account.uri, port.id)?.phase)">
                           {{ formatPhase(portStatus(account.uri, port.id)?.phase ?? 'idle') }}
                         </span>
-                        <span v-if="portStatus(account.uri, port.id)?.pttLive" class="rounded bg-red-600 px-1.5 py-0.5 text-xs font-semibold text-white">
-                          {{ port.kind === 'feed' ? 'Streaming' : portStatus(account.uri, port.id)?.pttLocked ? 'Live · locked' : 'Live' }}
+                        <span
+                          v-if="portStatus(account.uri, port.id)?.pttLive"
+                          class="inline-flex items-center gap-1.5 text-xs font-medium text-violet-300"
+                          :title="talkingTitle(account.uri, port)"
+                        >
+                          <span class="talking-dot" aria-hidden="true" />
+                          {{ talkingLabel(account.uri, port) }}
+                          <svg v-if="portStatus(account.uri, port.id)?.pttLocked" class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Talk locked">
+                            <path d="M7 10V7a5 5 0 0 1 10 0v3" /><rect x="5" y="10" width="14" height="11" rx="2" />
+                          </svg>
                         </span>
                         <span v-if="portStatus(account.uri, port.id)?.receiving" class="rounded bg-green-700 px-1.5 py-0.5 text-xs text-white">Receiving</span>
                       </div>
@@ -192,21 +200,19 @@
                 <option value="ptt-tap-lock">Hold to talk, tap to lock</option>
                 <option value="latch">Toggle on each press</option>
               </select>
-              <select v-model="rule.talkTo" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none sm:col-span-3" aria-label="Talk to">
-                <option value="port">Port talk group (Admin)</option>
-                <option value="reply">Reply to last caller</option>
-                <option value="targets">Selected targets…</option>
-              </select>
+              <button
+                type="button"
+                class="flex min-w-0 items-center justify-between gap-2 rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-left text-sm text-gray-100 hover:border-gray-500 focus:border-blue-500 focus:outline-none sm:col-span-3"
+                :class="{ 'border-amber-600 text-amber-200': rule.talkTo === 'targets' && !rule.targets.length }"
+                :title="talkToSummary(account.uri, rule)"
+                @click="openTargetPicker(account.uri, index)"
+              >
+                <span class="truncate">{{ talkToSummary(account.uri, rule) }}</span>
+                <svg class="h-4 w-4 shrink-0 text-gray-400" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M7 4l6 6-6 6" stroke="currentColor" stroke-width="1.8" fill="none" /></svg>
+              </button>
               <button type="button" class="text-xs text-red-300 hover:text-red-200 sm:col-span-1" @click="drafts[account.uri].inputs.splice(index, 1)">Remove</button>
-              <div v-if="rule.talkTo === 'targets'" class="flex flex-wrap gap-x-4 gap-y-1 sm:col-span-12">
-                <label v-for="target in catalogFor(account.uri, rule.port)" :key="`${target.type}:${target.id}`" class="inline-flex items-center gap-1.5 text-xs text-gray-300">
-                  <input v-model="rule.targets" type="checkbox" :value="`${target.type}:${target.id}`" class="h-3.5 w-3.5 rounded border-gray-600 bg-gray-700">
-                  {{ target.name }}
-                </label>
-              </div>
-              <p v-if="rule.talkTo === 'port' && portMode(account.uri, rule.port) === 'external'" class="text-xs text-amber-300 sm:col-span-12">
-                This port is in External mode: TalkToMe keeps no talk group for it. Select targets, and add
-                the user to its conferences in the Matrix to hear them.
+              <p v-if="rule.talkTo === 'targets' && rule.targets.length && portMode(account.uri, rule.port) === 'external'" class="text-xs text-gray-400 sm:col-span-12">
+                External port: TalkToMe adds it to no conference by itself. To hear a conference it talks to, add the user to that conference in the Matrix.
               </p>
             </div>
           </div>
@@ -273,6 +279,79 @@
         </ul>
       </div>
     </div>
+    <Teleport to="body">
+      <div
+        v-if="picker"
+        class="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-4 pt-[10vh]"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="target-picker-title"
+        @click.self="closeTargetPicker"
+        @keydown.esc="closeTargetPicker"
+      >
+        <div class="flex max-h-[75vh] w-full max-w-lg flex-col rounded-lg border border-gray-700 bg-gray-800 shadow-xl">
+          <div class="border-b border-gray-700 p-4">
+            <h4 id="target-picker-title" class="text-sm font-semibold text-white">
+              GPI {{ picker.gpi }} talks to
+            </h4>
+            <input
+              ref="pickerSearch"
+              v-model="picker.query"
+              type="search"
+              placeholder="Search conferences and users…"
+              class="mt-3 w-full rounded border border-gray-600 bg-gray-700 px-3 py-2 text-sm text-gray-100 focus:border-blue-500 focus:outline-none"
+              @keydown.enter.prevent="toggleFirstMatch"
+            >
+          </div>
+          <div class="min-h-0 flex-1 overflow-y-auto p-2">
+            <button
+              type="button"
+              class="flex w-full items-center gap-3 rounded px-3 py-2 text-left text-sm hover:bg-gray-700"
+              :class="picker.reply ? 'bg-blue-900/40 text-white' : 'text-gray-200'"
+              @click="pickReply"
+            >
+              <span class="flex h-4 w-4 items-center justify-center rounded-full border" :class="picker.reply ? 'border-blue-400 bg-blue-500' : 'border-gray-500'" aria-hidden="true" />
+              <span class="flex-1">Reply to last caller</span>
+            </button>
+            <template v-for="group in pickerGroups" :key="group.label">
+              <p v-if="group.items.length" class="mt-3 px-3 pb-1 text-xs font-semibold uppercase tracking-wide text-gray-500">{{ group.label }}</p>
+              <button
+                v-for="target in group.items"
+                :key="`${target.type}:${target.id}`"
+                type="button"
+                class="flex w-full items-center gap-3 rounded px-3 py-2 text-left text-sm hover:bg-gray-700"
+                :class="picker.selected.includes(`${target.type}:${target.id}`) ? 'bg-blue-900/40 text-white' : 'text-gray-200'"
+                @click="toggleTarget(`${target.type}:${target.id}`)"
+              >
+                <span
+                  class="flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px] leading-none"
+                  :class="picker.selected.includes(`${target.type}:${target.id}`) ? 'border-blue-400 bg-blue-500 text-white' : 'border-gray-500'"
+                  aria-hidden="true"
+                >{{ picker.selected.includes(`${target.type}:${target.id}`) ? '✓' : '' }}</span>
+                <span class="flex-1 truncate">{{ target.name }}</span>
+              </button>
+            </template>
+            <p v-if="!pickerGroups.some(group => group.items.length)" class="px-3 py-4 text-sm text-gray-500">No match.</p>
+          </div>
+          <div class="flex items-center justify-between gap-2 border-t border-gray-700 p-3">
+            <span class="text-xs text-gray-400">
+              {{ picker.reply ? 'Reply' : `${picker.selected.length} selected` }}
+            </span>
+            <div class="flex gap-2">
+              <button type="button" class="rounded bg-gray-700 px-3 py-1.5 text-sm text-gray-200 hover:bg-gray-600" @click="closeTargetPicker">Cancel</button>
+              <button
+                type="button"
+                class="rounded bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                :disabled="!picker.reply && !picker.selected.length"
+                @click="applyTargetPicker"
+              >
+                Apply
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>
 
@@ -302,7 +381,7 @@ interface InputDraft {
   gpi: number;
   port: string;
   action: TalktomeGpioAction;
-  talkTo: 'port' | 'reply' | 'targets';
+  talkTo: 'reply' | 'targets';
   /** `type:id` of each selected target. */
   targets: string[];
 }
@@ -335,6 +414,103 @@ const actionError = ref('');
 const actionMessage = ref('');
 const busyAccount = ref<string | null>(null);
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
+
+interface TargetPicker {
+  uri: string;
+  index: number;
+  gpi: number;
+  query: string;
+  reply: boolean;
+  selected: string[];
+}
+
+const picker = ref<TargetPicker | null>(null);
+const pickerSearch = ref<HTMLInputElement | null>(null);
+
+const pickerGroups = computed(() => {
+  const current = picker.value;
+  if (!current) return [];
+  const rule = drafts[current.uri]?.inputs[current.index];
+  const query = current.query.trim().toLowerCase();
+  const matches = catalogFor(current.uri, rule?.port ?? '')
+    .filter(target => !query || target.name.toLowerCase().includes(query))
+    .slice()
+    .sort((left, right) => left.name.localeCompare(right.name));
+  return [
+    { label: 'Conferences', items: matches.filter(target => target.type === 'conference') },
+    { label: 'Users', items: matches.filter(target => target.type === 'user') },
+  ];
+});
+
+function openTargetPicker(uri: string, index: number) {
+  const rule = drafts[uri]?.inputs[index];
+  if (!rule) return;
+  picker.value = {
+    uri,
+    index,
+    gpi: rule.gpi,
+    query: '',
+    reply: rule.talkTo === 'reply',
+    selected: rule.talkTo === 'targets' ? [...rule.targets] : [],
+  };
+  void nextTick(() => pickerSearch.value?.focus());
+}
+
+function closeTargetPicker() {
+  picker.value = null;
+}
+
+function pickReply() {
+  if (!picker.value) return;
+  picker.value.reply = true;
+  picker.value.selected = [];
+}
+
+function toggleTarget(value: string) {
+  const current = picker.value;
+  if (!current) return;
+  current.reply = false;
+  current.selected = current.selected.includes(value)
+    ? current.selected.filter(entry => entry !== value)
+    : [...current.selected, value];
+}
+
+function toggleFirstMatch() {
+  const first = pickerGroups.value.flatMap(group => group.items)[0];
+  if (first) toggleTarget(`${first.type}:${first.id}`);
+}
+
+function applyTargetPicker() {
+  const current = picker.value;
+  const rule = current && drafts[current.uri]?.inputs[current.index];
+  if (!current || !rule) return;
+  rule.talkTo = current.reply ? 'reply' : 'targets';
+  rule.targets = current.reply ? [] : [...current.selected];
+  closeTargetPicker();
+}
+
+function talkToSummary(uri: string, rule: InputDraft): string {
+  if (rule.talkTo === 'reply') return 'Reply to last caller';
+  if (!rule.targets.length) return 'Choose target…';
+  const catalog = catalogFor(uri, rule.port);
+  return rule.targets
+    .map((value) => {
+      const [type, id] = value.split(':');
+      return catalog.find(target => target.type === type && target.id === Number(id))?.name ?? `${type} ${id}`;
+    })
+    .join(', ');
+}
+
+/** Like talktome's status: "Talking" and to whom. */
+function talkingLabel(uri: string, port: TalktomeBridgeServerPort): string {
+  if (port.kind === 'feed') return 'Streaming';
+  const targets = portStatus(uri, port.id)?.targets ?? [];
+  return targets.length ? `Talking → ${targetNames(port, targets)}` : 'Talking';
+}
+
+function talkingTitle(uri: string, port: TalktomeBridgeServerPort): string {
+  return portStatus(uri, port.id)?.pttLocked ? `${talkingLabel(uri, port)} (locked)` : talkingLabel(uri, port);
+}
 
 const currentGlobalStatus = computed(() => props.globalStatus ?? apiGlobalStatus.value);
 const currentStatuses = computed(() => (props.statuses.length ? props.statuses : apiStatuses.value));
@@ -416,7 +592,7 @@ function draftFrom(mapping: TalktomeAccountMapping): AccountDraft {
       gpi: rule.gpi,
       port: rule.port,
       action: rule.action,
-      talkTo: rule.talkTo.kind,
+      talkTo: rule.talkTo.kind === 'reply' ? 'reply' : 'targets',
       targets: rule.talkTo.kind === 'targets' ? rule.talkTo.targets.map(target => `${target.type}:${target.id}`) : [],
     })),
     outputs: mapping.gpio.outputs.map(rule => ({ ...rule })),
@@ -445,7 +621,7 @@ function addInput(uri: string) {
     gpi: freeIndex(draft.inputs.map(rule => rule.gpi)),
     port: userPortsFor(uri)[0]?.id ?? '',
     action: 'ptt',
-    talkTo: 'port',
+    talkTo: 'targets',
     targets: [],
   });
 }
@@ -486,7 +662,7 @@ function payloadFrom(uri: string, enabled: boolean): TalktomeAccountMappingInput
                 return { type: type as TalktomeTarget['type'], id: Number(id) };
               }),
             }
-          : { kind: rule.talkTo },
+          : { kind: 'reply' as const },
       })),
       outputs: draft.outputs.map(rule => ({ ...rule })),
     },
@@ -602,3 +778,34 @@ async function refreshServer() {
   }
 }
 </script>
+
+<style scoped>
+/* talktome Admin status "Talking" LED: violet, pulsing. */
+.talking-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #8b5cf6;
+  animation: talking-pulse 1.35s ease-in-out infinite;
+}
+
+@keyframes talking-pulse {
+  0%, 100% {
+    opacity: 0.72;
+    transform: scale(0.82);
+    box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.12), 0 0 5px rgba(139, 92, 246, 0.28);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+    box-shadow: 0 0 0 4px rgba(139, 92, 246, 0.2), 0 0 12px rgba(139, 92, 246, 0.55);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .talking-dot {
+    animation: none;
+    box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.18);
+  }
+}
+</style>

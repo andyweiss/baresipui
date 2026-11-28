@@ -400,7 +400,7 @@ The file has this shape:
       "bitrateBps": 64000,
       "gpio": {
         "inputs": [
-          { "gpi": 1, "port": "user-41", "action": "ptt-tap-lock", "talkTo": { "kind": "port" } },
+          { "gpi": 1, "port": "user-41", "action": "ptt-tap-lock", "talkTo": { "kind": "reply" } },
           { "gpi": 2, "port": "user-42", "action": "ptt",
             "talkTo": { "kind": "targets", "targets": [{ "type": "conference", "id": 7 }] } }
         ],
@@ -466,15 +466,15 @@ it talks to:
   - `ptt-tap-lock` — talk while held; a tap shorter than 400 ms latches,
     the next press releases;
   - `latch` — every press toggles;
-  - talk to the port's talk group (`port`), Reply (`reply`) or explicit
-    users/conferences (`targets`).
+  - talk to the selected users/conferences (`targets`, one or more, picked
+    from the port's talktome target list in a searchable dialog) or answer
+    the last caller (`reply`).
   GPIO presses work in every mode. A held GPI ends with the call that held it.
 
-talktome keeps no talk group for ports in External mode (Admin hides it), so
-GPIO rules for such ports should name their targets. talktome also joins a
-bridge user to its conferences only for Audio level and Always on; for an
-External port, add the user to its conferences in the talktome Matrix to hear
-them.
+A GPIO rule always names its own targets or Reply; it does not use the
+port's talk group from talktome Admin. talktome joins a bridge user to its
+conferences only for Audio level and Always on; for an External port, add the
+user to the conferences it talks to in the talktome Matrix to hear them.
 
 Lock state is reported as `lockActive` in talk-state. If a producer remains
 paused, SIP audio can be healthy while the conference hears nothing.
@@ -765,8 +765,8 @@ the account is not on a mediasoup device yet — enable the mapping in the UI so
   threshold; the meter follows the port's channel, not the whole call.
 - For GPIO rules and tally, verify SIP telephone-event/DTMF and the 1-6
   indices, and that the rule names the port id talktome uses (`user-<id>`).
-- An External port without targets cannot talk from a `port` GPIO rule; the
-  port shows *No talk target*.
+- A Reply rule does nothing until someone has called the port; the port then
+  shows *No talk target*.
 - Check event transport status. SSE may fall back to polling; neither path
   should remain disconnected.
 
