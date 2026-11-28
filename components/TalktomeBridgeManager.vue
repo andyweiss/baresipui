@@ -697,7 +697,7 @@ async function putAccount(uri: string, body: TalktomeAccountMappingInput) {
     actionMessage.value = result.runtimeError
       ? `Saved; the bridge reported: ${result.runtimeError}`
       : result.requiresRestart
-        ? 'Saved. The account audio devices changed; restart baresip if calls do not use the bridge.'
+        ? 'Saved, but baresip could not take over the new audio devices; restart baresip before the next call.'
         : 'Saved.';
     delete drafts[uri];
     await loadConfig();

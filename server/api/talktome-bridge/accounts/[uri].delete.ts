@@ -8,6 +8,7 @@ import { getTalktomeBridgeRuntime } from '../../../services/talktome/runtime';
 import { withTalktomeAccountLifecycleLock } from '../../../services/talktome/account-lifecycle-lock';
 import { withTalktomeMappingJournal } from '../../../services/talktome/transaction-journal';
 import { stateManager } from '../../../services/state-manager';
+import { applyLiveAccountAudio } from '../../../services/talktome/live-account';
 
 export default defineEventHandler(async (event) => {
   const environment = readTalktomeBridgeEnvironment();
@@ -106,6 +107,13 @@ export default defineEventHandler(async (event) => {
     ),
   );
 
+  // New audio devices take effect in the running baresip without a restart.
+  let liveAccountError: string | undefined;
+  if (requiresRestart) {
+    liveAccountError = await applyLiveAccountAudio(environment.accountsConfigPath, accountUri);
+    if (!liveAccountError) requiresRestart = false;
+  }
+
   let runtimeError: string | undefined;
   const runtime = getTalktomeBridgeRuntime();
   if (!runtime) {
@@ -122,6 +130,7 @@ export default defineEventHandler(async (event) => {
     success: true,
     accountUri,
     requiresRestart,
+    ...(liveAccountError ? { liveAccountError } : {}),
     runtimeRefreshed: !runtimeError,
     ...(runtimeError ? { runtimeError } : {}),
   };
