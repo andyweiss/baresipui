@@ -60,14 +60,12 @@ export interface TalktomeGpioInputRule {
   talkTo: TalktomeGpioTalkTo;
 }
 
-/** `live`: this port talks. `active`: someone talks to this port. */
-export type TalktomeGpioSignal = 'live' | 'active';
-
+/** Tally: the GPO is on while someone talks to the port. */
 export interface TalktomeGpioOutputRule {
   /** Outbound GPIO index 1-6. */
   gpo: number;
+  /** talktome user port id, e.g. `user-12`. */
   port: string;
-  signal: TalktomeGpioSignal;
 }
 
 export interface TalktomeGpioConfig {

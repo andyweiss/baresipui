@@ -373,7 +373,9 @@ server announcement.
 Per exposed SIP account baresipui keeps only:
 
 - `enabled` — exposed to talktome; its audio devices are `mediasoup,<key>`;
-- `key` — module context key and device id stem (`baresip:<key>:in|out`);
+- `key` — module context key and device id stem (`baresip:<key>:in|out`),
+  generated from the SIP user when the account is first exposed. It is not
+  editable in the UI: talktome Admin assignments refer to it;
 - `label` — device name shown in talktome Admin;
 - `mixLocalCallers` and `bitrateBps` (per channel; a stereo lane uses twice);
 - `gpio.inputs` and `gpio.outputs` — external trigger and tally rules;
@@ -405,8 +407,7 @@ The file has this shape:
             "talkTo": { "kind": "targets", "targets": [{ "type": "conference", "id": 7 }] } }
         ],
         "outputs": [
-          { "gpo": 1, "port": "user-41", "signal": "live" },
-          { "gpo": 2, "port": "user-41", "signal": "active" }
+          { "gpo": 1, "port": "user-41" }
         ]
       },
       "previousAudioSource": "alsa,default",
@@ -480,10 +481,11 @@ Lock state is reported as `lockActive` in talk-state. If a producer remains
 paused, SIP audio can be healthy while the conference hears nothing.
 
 **GPIO output rules** (tally) send a GPO as DTMF into every call of the
-account: `live` while the port talks (or a feed streams), `active` while
-someone talks to it or its streams carry audio. A new or changed rule gets the
-current state at once. GPO and GPI indices are 1 through 6; confirm that the
-SIP device uses the same DTMF GPIO mapping and that telephone-event works.
+account while someone talks to the port: talktome reports it addressed (the
+user directly, or a conference it is in) or its return streams carry audio.
+A new or changed rule gets the current state at once. GPO and GPI indices are
+1 through 6; confirm that the SIP device uses the same DTMF GPIO mapping and
+that telephone-event works.
 
 With `mixLocalCallers=true`, concurrent SIP callers on one account form a
 party line: they are mixed into the account's stereo frame (each port takes

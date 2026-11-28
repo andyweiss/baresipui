@@ -178,14 +178,12 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
     const mapping = makeMapping({
       gpio: {
         inputs: [{ gpi: 2, port: 'user-41', action: 'ptt', talkTo: { kind: 'targets', targets: [{ type: 'conference', id: 10 }] } }],
-        outputs: [{ gpo: 3, port: 'user-41', signal: 'live' }],
+        outputs: [],
       },
     });
-    const tally = vi.fn();
     const { harness, orchestrator } = setup(
       [makeUserPort({ userId: 41, mode: 'external', targets: [] })],
       mapping,
-      { onTally: tally },
     );
     await orchestrator.initialize();
     await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
@@ -198,19 +196,19 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
     expect(harness.api.setTalkState).toHaveBeenLastCalledWith('session-user-41', {
       talking: true, targets: [{ type: 'conference', id: 10 }], lockActive: false,
     });
-    expect(tally).toHaveBeenLastCalledWith(expect.objectContaining({ gpo: 3, active: true, signal: 'live' }));
 
     await orchestrator.gpioInput(ACCOUNT_URI, 'call-1', 2, false);
     expect(harness.api.setTalkState).toHaveBeenLastCalledWith('session-user-41', {
       talking: false, targets: [], lockActive: false,
     });
-    expect(tally).toHaveBeenLastCalledWith(expect.objectContaining({ gpo: 3, active: false }));
   });
 
-  it('sends the current tally when a GPO rule is added during a call', async () => {
-    const accounts: Record<string, TalktomeAccountMapping> = { [ACCOUNT_URI]: makeMapping() };
+  it('switches a GPO on while someone talks to the port, and sends it at once for a new rule', async () => {
+    const accounts: Record<string, TalktomeAccountMapping> = {
+      [ACCOUNT_URI]: makeMapping({ gpio: { inputs: [], outputs: [{ gpo: 3, port: 'user-41' }] } }),
+    };
     const tally = vi.fn();
-    const harness = makeBridgeHarness(accounts, [makeUserPort({ userId: 41, mode: 'always-on' })]);
+    const harness = makeBridgeHarness(accounts, [makeUserPort({ userId: 41 })]);
     const orchestrator = new TalktomeBridgeOrchestrator({
       bridgeId: 'bridge-main',
       api: asBridgeApi(harness.api),
@@ -224,11 +222,25 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
     orchestrators.push(orchestrator);
     await orchestrator.initialize();
     await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+    await harness.waitForStream('session-user-41');
     expect(tally).not.toHaveBeenCalled();
 
-    accounts[ACCOUNT_URI] = makeMapping({ gpio: { inputs: [], outputs: [{ gpo: 3, port: 'user-41', signal: 'live' }] } });
+    harness.emitEvent('session-user-41', {
+      id: 't1', event: 'incoming-talk-state', at: 'now',
+      payload: { state: { addressedNow: [{ targetType: 'conference', targetId: 9, at: 1 }] } },
+    });
+    await settleAsync();
+    expect(tally).toHaveBeenLastCalledWith(expect.objectContaining({ gpo: 3, active: true, portId: 'user-41', callIds: ['call-1'] }));
+
+    accounts[ACCOUNT_URI] = makeMapping({ gpio: { inputs: [], outputs: [{ gpo: 5, port: 'user-41' }] } });
     await orchestrator.refreshAccounts();
-    expect(tally).toHaveBeenCalledWith(expect.objectContaining({ gpo: 3, active: true, signal: 'live' }));
+    expect(tally).toHaveBeenLastCalledWith(expect.objectContaining({ gpo: 5, active: true }));
+
+    harness.emitEvent('session-user-41', {
+      id: 't2', event: 'incoming-talk-state', at: 'now', payload: { state: { addressedNow: [] } },
+    });
+    await settleAsync();
+    expect(tally).toHaveBeenLastCalledWith(expect.objectContaining({ gpo: 5, active: false }));
   });
 
   it('a GPIO tap latches talk, the next press releases it (tap to lock)', async () => {

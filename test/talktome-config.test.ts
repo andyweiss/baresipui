@@ -74,8 +74,10 @@ describe('talktome bridge configuration (version 2)', () => {
               },
             ],
             outputs: [
-              { gpo: 1, port: 'user-41', signal: 'live' },
-              { gpo: 2, port: 'feed-3', signal: 'active' },
+              { gpo: 1, port: 'user-41' },
+              { gpo: 2, port: 'user-42', signal: 'active' },
+              // A "port talks" tally of an earlier build is dropped.
+              { gpo: 3, port: 'user-41', signal: 'live' },
             ],
           },
         },
@@ -114,7 +116,7 @@ describe('talktome bridge configuration (version 2)', () => {
               { gpi: 5, port: 'user-6' },
               { gpi: 6, port: 'user-7', talkTo: { kind: 'port' } },
             ],
-            outputs: [{ gpo: 1, port: 'port-1', signal: 'live' }, { gpo: 2, port: 'user-1', signal: 'talking' }],
+            outputs: [{ gpo: 1, port: 'port-1' }, { gpo: 2, port: 'user-1', signal: 'talking' }],
           },
         },
       },
@@ -133,7 +135,7 @@ describe('talktome bridge configuration (version 2)', () => {
       'accounts.sip:c@example.com.gpio.inputs[6].talkTo must name targets or reply',
       'accounts.sip:c@example.com.gpio.inputs[7].talkTo.kind must be reply or targets',
       'accounts.sip:c@example.com.gpio.outputs[0].port must be a talktome port id such as user-12',
-      'accounts.sip:c@example.com.gpio.outputs[1].signal must be live or active',
+      'accounts.sip:c@example.com.gpio.outputs[1].signal is not supported',
     ]));
     expect(issuesOf({ version: 3, accounts: {} })).toEqual(['version must be 2']);
   });
@@ -184,8 +186,7 @@ describe('talktome bridge configuration (version 2)', () => {
           talkTo: { kind: 'targets', targets: [{ type: 'conference', id: 9 }, { type: 'user', id: 7 }] },
         }],
         outputs: [
-          { gpo: 1, port: 'user-41', signal: 'active' },
-          { gpo: 2, port: 'user-41', signal: 'live' },
+          { gpo: 1, port: 'user-41' },
         ],
       },
       previousAudioSource: 'alsa,in_ch1',

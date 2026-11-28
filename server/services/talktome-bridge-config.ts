@@ -577,16 +577,18 @@ function normalizeGpio(value: unknown, location: string, issues: string[]): Talk
       if (typeof raw.port !== 'string' || !PORT_ID.test(raw.port)) {
         issues.push(`${at}.port must be a talktome port id such as user-12`);
       }
-      if (raw.signal !== 'live' && raw.signal !== 'active') {
-        issues.push(`${at}.signal must be live or active`);
-      }
       if (gpo === undefined || typeof raw.port !== 'string' || !PORT_ID.test(raw.port)) return;
-      if (raw.signal !== 'live' && raw.signal !== 'active') return;
+      // Earlier builds also had a "port talks" signal; that tally is gone.
+      if (raw.signal === 'live') return;
+      if (raw.signal !== undefined && raw.signal !== 'active') {
+        issues.push(`${at}.signal is not supported`);
+        return;
+      }
       if (outputs.some((existing) => existing.gpo === gpo)) {
         issues.push(`${at}.gpo ${gpo} is already mapped`);
         return;
       }
-      outputs.push({ gpo, port: raw.port, signal: raw.signal });
+      outputs.push({ gpo, port: raw.port });
     });
   }
   return { inputs, outputs };
@@ -722,11 +724,7 @@ function migrateLegacyMapping(
   }
   if (port?.startsWith('user-')) {
     const activeGpo = gpioIndex(tally.activeGpo);
-    const liveGpo = gpioIndex(tally.liveGpo);
-    if (activeGpo !== undefined) outputs.push({ gpo: activeGpo, port, signal: 'active' });
-    if (liveGpo !== undefined && liveGpo !== activeGpo) {
-      outputs.push({ gpo: liveGpo, port, signal: 'live' });
-    }
+    if (activeGpo !== undefined) outputs.push({ gpo: activeGpo, port });
   }
   const key = typeof value.key === 'string' && CONTEXT_KEY.test(value.key) &&
     value.key.length <= MAX_CONTEXT_KEY_LENGTH ? value.key : undefined;

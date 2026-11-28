@@ -61,7 +61,6 @@ export interface TalktomeTallyUpdate {
   portId: string;
   gpo: number;
   active: boolean;
-  signal: 'live' | 'active';
 }
 
 export interface TalktomeBridgeOrchestratorCallbacks {
@@ -144,7 +143,6 @@ interface PortRuntime {
   moduleReceiveActive: boolean;
   receiveActiveProducers: Set<string>;
   activeTally: boolean;
-  liveTally: boolean;
   replyTarget?: TalktomeTarget;
   panelSettings: PanelSettings;
   targetAudioStates: Map<string, TargetAudioState>;
@@ -629,8 +627,7 @@ export class TalktomeBridgeOrchestrator {
     if (first) return;
     for (const port of account.ports.values()) {
       await this.enqueuePort(port, async () => {
-        await this.emitTally(port, 'live', port.liveTally);
-        await this.emitTally(port, 'active', port.activeTally);
+        await this.emitTally(port, port.activeTally);
       });
     }
   }
@@ -740,7 +737,6 @@ export class TalktomeBridgeOrchestrator {
       moduleReceiveActive: false,
       receiveActiveProducers: new Set(),
       activeTally: false,
-      liveTally: false,
       panelSettings: emptyPanelSettings(),
       targetAudioStates: new Map(),
       lifecycleEvents: [],
@@ -903,7 +899,6 @@ export class TalktomeBridgeOrchestrator {
     port.warning = undefined;
     port.phase = 'idle';
     await this.updateActiveTally(port);
-    await this.updateLiveTally(port);
   }
 
   /** talktome lost the session (restart, kick): rebuild it, the call stays. */
@@ -1615,7 +1610,6 @@ export class TalktomeBridgeOrchestrator {
         this.reportError(rollback, port.account.accountUri));
       throw error;
     }
-    await this.updateLiveTally(port);
     this.emitStatus(port.account);
   }
 
@@ -1650,7 +1644,6 @@ export class TalktomeBridgeOrchestrator {
       const failure = combinedError('PTT safety gate failed', failures);
       port.lastError = errorMessage(failure);
       this.schedulePttSafetyRetry(port);
-      await this.updateLiveTally(port);
       this.emitStatus(port.account);
       throw failure;
     }
@@ -1660,7 +1653,6 @@ export class TalktomeBridgeOrchestrator {
     port.pttOffPending = false;
     port.reportedLock = false;
     port.reportedTargets = '';
-    await this.updateLiveTally(port);
     this.emitStatus(port.account);
   }
 
@@ -1698,19 +1690,13 @@ export class TalktomeBridgeOrchestrator {
     const active = port.incomingTalkActive || port.moduleReceiveActive || port.receiveActiveProducers.size > 0;
     if (active === port.activeTally) return;
     port.activeTally = active;
-    await this.emitTally(port, 'active', active);
+    await this.emitTally(port, active);
   }
 
-  private async updateLiveTally(port: PortRuntime): Promise<void> {
-    if (port.pttLive === port.liveTally) return;
-    port.liveTally = port.pttLive;
-    await this.emitTally(port, 'live', port.liveTally);
-  }
-
-  private async emitTally(port: PortRuntime, signal: 'live' | 'active', active: boolean): Promise<void> {
+  private async emitTally(port: PortRuntime, active: boolean): Promise<void> {
     const mapping = this.options.accounts.getAccount(port.account.accountUri);
     for (const rule of mapping?.gpio.outputs ?? []) {
-      if (rule.port !== port.portId || rule.signal !== signal) continue;
+      if (rule.port !== port.portId) continue;
       try {
         await this.options.callbacks?.onTally?.({
           accountUri: port.account.accountUri,
@@ -1718,7 +1704,6 @@ export class TalktomeBridgeOrchestrator {
           portId: port.portId,
           gpo: rule.gpo,
           active,
-          signal,
         });
       } catch (error) {
         this.reportError(error, port.account.accountUri);

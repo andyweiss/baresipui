@@ -221,7 +221,7 @@
           <div>
             <div class="flex items-center justify-between">
               <h5 class="text-xs font-semibold uppercase tracking-wide text-gray-400">GPIO outputs (tally)</h5>
-              <button type="button" class="text-xs text-blue-300 hover:text-blue-200 disabled:opacity-40" :disabled="!portsFor(account.uri).length || drafts[account.uri].outputs.length >= 6" @click="addOutput(account.uri)">
+              <button type="button" class="text-xs text-blue-300 hover:text-blue-200 disabled:opacity-40" :disabled="!userPortsFor(account.uri).length || drafts[account.uri].outputs.length >= 6" @click="addOutput(account.uri)">
                 + Add output
               </button>
             </div>
@@ -230,13 +230,10 @@
                 <option v-for="n in gpioOptions" :key="n" :value="n">GPO {{ n }}</option>
               </select>
               <select v-model="rule.port" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none sm:col-span-5" aria-label="Port">
-                <option v-for="port in portsFor(account.uri)" :key="port.id" :value="port.id">{{ port.label }}</option>
-                <option v-if="rule.port && !portsFor(account.uri).some(port => port.id === rule.port)" :value="rule.port">{{ rule.port }} (not assigned)</option>
+                <option v-for="port in userPortsFor(account.uri)" :key="port.id" :value="port.id">{{ port.label }}</option>
+                <option v-if="rule.port && !userPortsFor(account.uri).some(port => port.id === rule.port)" :value="rule.port">{{ rule.port }} (not assigned)</option>
               </select>
-              <select v-model="rule.signal" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none sm:col-span-4" aria-label="Signal">
-                <option value="live">On while this port talks</option>
-                <option value="active">On while someone talks to it</option>
-              </select>
+              <span class="self-center text-xs text-gray-400 sm:col-span-4">On while someone talks to it</span>
               <button type="button" class="text-xs text-red-300 hover:text-red-200 sm:col-span-1" @click="drafts[account.uri].outputs.splice(index, 1)">Remove</button>
             </div>
           </div>
@@ -247,9 +244,6 @@
             <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label class="text-xs text-gray-400">Device name in TalkToMe
                 <input v-model.trim="drafts[account.uri].label" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none mt-1 w-full" maxlength="80">
-              </label>
-              <label class="text-xs text-gray-400">Device key (changes need idle calls)
-                <input v-model.trim="drafts[account.uri].key" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none mt-1 w-full" maxlength="48">
               </label>
               <label class="text-xs text-gray-400">Opus bitrate per channel
                 <select v-model.number="drafts[account.uri].bitrateBps" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none mt-1 w-full">
@@ -366,7 +360,6 @@ import type {
   TalktomeBridgeServerPort,
   TalktomeBridgeStatus,
   TalktomeGpioAction,
-  TalktomeGpioSignal,
   TalktomePttMode,
   TalktomeTarget,
 } from '~/types';
@@ -389,7 +382,6 @@ interface InputDraft {
 interface OutputDraft {
   gpo: number;
   port: string;
-  signal: TalktomeGpioSignal;
 }
 
 interface AccountDraft {
@@ -630,8 +622,7 @@ function addOutput(uri: string) {
   const draft = drafts[uri];
   draft.outputs.push({
     gpo: freeIndex(draft.outputs.map(rule => rule.gpo)),
-    port: portsFor(uri)[0]?.id ?? '',
-    signal: 'live',
+    port: userPortsFor(uri)[0]?.id ?? '',
   });
 }
 

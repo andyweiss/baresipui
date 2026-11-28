@@ -160,7 +160,7 @@ describe('talktome mapping transaction journal recovery', () => {
       previousAudioPlayer: 'alsa,original-out',
       gpio: {
         inputs: [{ gpi: 2, port: 'user-41', action: 'ptt', talkTo: { kind: 'targets', targets: [{ type: 'conference', id: 9 }] } }],
-        outputs: [{ gpo: 3, port: 'user-41', signal: 'active' }],
+        outputs: [{ gpo: 3, port: 'user-41' }],
       },
     });
     // The version 1 shape: talktome endpoint and PTT chosen in baresipui.
