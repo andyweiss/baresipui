@@ -17,6 +17,7 @@ struct ms_port_pool ms_port_pool;
 struct sa ms_bind_addr;
 
 static struct tmr telemetry_tmr;
+static struct tmr vad_tmr;
 
 
 static void context_destructor(void *arg)
@@ -420,6 +421,81 @@ static void telemetry_context(struct ms_context *ctx, uint64_t now)
 }
 
 
+struct vad_report {
+	char lane[MS_LANE_SIZE];
+	bool active;
+	double dbfs;
+};
+
+
+static void vad_context(struct ms_context *ctx)
+{
+	struct vad_report reportv[MS_MAX_LANES];
+	size_t count = 0;
+	struct le *le;
+	size_t i;
+
+	mtx_lock(ctx->mutex);
+	for (le = ctx->lanes.head; le && count < MS_MAX_LANES; le = le->next) {
+		struct ms_lane *lane = le->data;
+		bool active;
+
+		if (!lane->vad_enabled || lane->closing)
+			continue;
+		active = lane->vad_level_dbfs >= lane->vad_threshold_dbfs;
+		if (active != lane->vad_active_sent) {
+			lane->vad_active_sent = active;
+			str_ncpy(reportv[count].lane, lane->id,
+				 sizeof(reportv[count].lane));
+			reportv[count].active = active;
+			reportv[count].dbfs = lane->vad_level_dbfs;
+			++count;
+		}
+		lane->vad_level_dbfs = MS_DBFS_FLOOR;
+	}
+	mtx_unlock(ctx->mutex);
+
+	for (i = 0; i < count; ++i) {
+		module_event("mediasoup_bridge", "MS_TX_VAD", NULL, NULL,
+			     "{\"key\":\"%s\",\"lane\":\"%s\","
+			     "\"active\":%s,\"dbfs\":%.1f}",
+			     ctx->key, reportv[i].lane,
+			     reportv[i].active ? "true" : "false",
+			     reportv[i].dbfs);
+	}
+}
+
+
+static void vad_handler(void *arg)
+{
+	struct ms_context **contextv = NULL;
+	struct le *le;
+	size_t context_count;
+	size_t context_index = 0;
+	size_t i;
+	(void)arg;
+
+	tmr_start(&vad_tmr, MS_VAD_MS, vad_handler, NULL);
+
+	mtx_lock(ms_contexts_mutex);
+	context_count = list_count(&ms_contexts);
+	if (context_count) {
+		contextv = mem_zalloc(context_count * sizeof(*contextv), NULL);
+		if (contextv) {
+			for (le = ms_contexts.head; le; le = le->next)
+				contextv[context_index++] = mem_ref(le->data);
+		}
+	}
+	mtx_unlock(ms_contexts_mutex);
+
+	for (i = 0; i < context_index; ++i) {
+		vad_context(contextv[i]);
+		mem_deref(contextv[i]);
+	}
+	mem_deref(contextv);
+}
+
+
 static void telemetry_handler(void *arg)
 {
 	struct ms_context **contextv = NULL;
@@ -545,6 +621,7 @@ static int module_init(void)
 	     MS_MAX_LANES);
 
 	tmr_start(&telemetry_tmr, MS_TELEMETRY_MS, telemetry_handler, NULL);
+	tmr_start(&vad_tmr, MS_VAD_MS, vad_handler, NULL);
 
 	info("mediasoup_bridge: loaded, bind=%J, even RTP ports %u-%u "
 	     "(%zu slots)\n", &ms_bind_addr, ms_port_pool.first,
@@ -565,6 +642,7 @@ static int module_close(void)
 	size_t active;
 
 	tmr_cancel(&telemetry_tmr);
+	tmr_cancel(&vad_tmr);
 	ms_commands_unregister();
 	active = ms_audio_active_devices();
 	ms_audio_unregister();

@@ -137,17 +137,19 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
     expect(ports.find((port) => port.portId === 'user-42')!.consumerCount).toBe(0);
   });
 
-  it('audio-level ports talk to their talktome talk group while the lane level is above the Admin threshold', async () => {
+  it('audio-level ports run the module trigger with the Admin threshold and talk while it fires', async () => {
     const { harness, orchestrator } = setup([
       makeUserPort({ userId: 41, mode: 'audio-level', thresholdDb: -40, targets: [{ type: 'conference', id: 9 }, { type: 'user', id: 77 }] }),
     ]);
     await orchestrator.initialize();
     await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+    expect(harness.module.setVad).toHaveBeenCalledWith(ACCOUNT_KEY, 'user-41', -40);
 
-    await orchestrator.updateTxLevel(ACCOUNT_KEY, 'user-41', -50);
+    // Level telemetry no longer decides once the module triggers itself.
+    await orchestrator.updateTxLevel(ACCOUNT_KEY, 'user-41', -20);
     expect(harness.api.resumeProducer).not.toHaveBeenCalled();
 
-    await orchestrator.updateTxLevel(ACCOUNT_KEY, 'user-41', -20);
+    await orchestrator.updateVad(ACCOUNT_KEY, 'user-41', true);
     expect(harness.module.setTransmitMuted).toHaveBeenLastCalledWith(ACCOUNT_KEY, 'user-41', false);
     expect(harness.api.setTalkState).toHaveBeenLastCalledWith('session-user-41', {
       talking: true,
@@ -155,12 +157,33 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
       lockActive: false,
     });
 
-    await orchestrator.updateTxLevel(ACCOUNT_KEY, 'user-41', -60);
+    await orchestrator.updateVad(ACCOUNT_KEY, 'user-41', false);
     await settleAsync();
     expect(harness.api.setTalkState).toHaveBeenLastCalledWith('session-user-41', {
       talking: false, targets: [], lockActive: false,
     });
     expect(harness.api.pauseProducer).toHaveBeenCalled();
+  });
+
+  it('falls back to level telemetry when the module has no audio-level trigger', async () => {
+    const { harness, orchestrator } = setup([makeUserPort({ userId: 41, mode: 'audio-level', thresholdDb: -40 })]);
+    harness.module.setVad.mockRejectedValue(new Error('Module command failed: unknown command'));
+    await orchestrator.initialize();
+    await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+
+    await orchestrator.updateTxLevel(ACCOUNT_KEY, 'user-41', -50);
+    expect(harness.api.resumeProducer).not.toHaveBeenCalled();
+    await orchestrator.updateTxLevel(ACCOUNT_KEY, 'user-41', -20);
+    expect(harness.api.resumeProducer).toHaveBeenCalled();
+  });
+
+  it('turns the module trigger off when Admin switches the port to External', async () => {
+    const { harness, orchestrator } = setup([makeUserPort({ userId: 41, mode: 'audio-level', thresholdDb: -40 })]);
+    await orchestrator.initialize();
+    await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+    harness.setPorts([makeUserPort({ userId: 41, mode: 'external', targets: [] })]);
+    await orchestrator.refreshAccounts();
+    expect(harness.module.setVad).toHaveBeenLastCalledWith(ACCOUNT_KEY, 'user-41', null);
   });
 
   it('always-on ports talk as soon as the session is up', async () => {
@@ -250,7 +273,7 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
         outputs: [],
       },
     });
-    const { harness, orchestrator } = setup([makeUserPort({ userId: 41, mode: 'audio-level' })], mapping);
+    const { harness, orchestrator } = setup([makeUserPort({ userId: 41, mode: 'external', targets: [] })], mapping);
     await orchestrator.initialize();
     await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
 
@@ -264,6 +287,18 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
     await orchestrator.gpioInput(ACCOUNT_URI, 'call-1', 1, true);
     await orchestrator.gpioInput(ACCOUNT_URI, 'call-1', 1, false);
     expect(orchestrator.getStatus(ACCOUNT_URI)!.ports[0]).toMatchObject({ pttLive: false, pttLocked: false });
+  });
+
+  it('ignores GPIO rules for ports in Audio level or Always on mode', async () => {
+    const mapping = makeMapping({
+      gpio: { inputs: [{ gpi: 1, port: 'user-41', action: 'ptt', talkTo: { kind: 'targets', targets: [{ type: 'user', id: 77 }] } }], outputs: [] },
+    });
+    const { harness, orchestrator } = setup([makeUserPort({ userId: 41, mode: 'audio-level' })], mapping);
+    await orchestrator.initialize();
+    await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+    await orchestrator.gpioInput(ACCOUNT_URI, 'call-1', 1, true);
+    expect(harness.api.resumeProducer).not.toHaveBeenCalled();
+    expect(orchestrator.getStatus(ACCOUNT_URI)!.ports[0].pttLive).toBe(false);
   });
 
   it('a GPIO Reply rule talks to the last caller and does nothing without one', async () => {
@@ -296,7 +331,7 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
     const mapping = makeMapping({
       gpio: { inputs: [{ gpi: 1, port: 'user-41', action: 'ptt', talkTo: { kind: 'targets', targets: [{ type: 'conference', id: 9 }] } }], outputs: [] },
     });
-    const { orchestrator } = setup([makeUserPort({ userId: 41 })], mapping);
+    const { orchestrator } = setup([makeUserPort({ userId: 41, mode: 'external', targets: [] })], mapping);
     await orchestrator.initialize();
     await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
     await orchestrator.callEstablished(ACCOUNT_URI, 'call-2');

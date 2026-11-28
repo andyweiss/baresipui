@@ -699,6 +699,54 @@ static int print_source_stat(struct re_printf *pf,
 }
 
 
+/* ms_lane_vad <key> <lane> <thresholdDb -96..0>|off */
+static int cmd_lane_vad(struct re_printf *pf, void *arg)
+{
+	struct command_params params;
+	struct ms_context *ctx = NULL;
+	bool enable = true;
+	double threshold = 0.0;
+	char *end = NULL;
+	int err;
+
+	err = parse_params(&params, arg, 3, 3);
+	if (err)
+		return command_error(pf, "", "invalid-parameters", err);
+
+	if (!str_cmp(params.argv[2], "off")) {
+		enable = false;
+		threshold = MS_DBFS_FLOOR;
+	}
+	else {
+		errno = 0;
+		threshold = strtod(params.argv[2], &end);
+		if (errno || !end || *end || threshold < MS_DBFS_FLOOR ||
+		    threshold > 0.0)
+			return command_error(pf, params.argv[0],
+					     "invalid-threshold", EINVAL);
+	}
+
+	err = command_context(&ctx, pf, params.argv[0]);
+	if (err)
+		return err;
+
+	err = ms_lane_set_vad(ctx, params.argv[1], enable, threshold);
+	if (err) {
+		mem_deref(ctx);
+		return command_error(pf, params.argv[0],
+				     lane_error_reason(err, "vad-failed"), err);
+	}
+
+	err = re_hprintf(pf,
+			 "{\"key\":\"%s\",\"lane\":\"%s\","
+			 "\"vad\":%s,\"thresholdDb\":%.1f}",
+			 ctx->key, params.argv[1], enable ? "true" : "false",
+			 threshold);
+	mem_deref(ctx);
+	return err;
+}
+
+
 static int print_lane_stat(struct re_printf *pf, const struct ms_lane *lane)
 {
 	char remote[64] = "";
@@ -812,6 +860,8 @@ static const struct cmd commandv[] = {
 	 cmd_lane_gain},
 	{"ms_lane_tone", 0, CMD_PRM, "Set a lane's test tone",
 	 cmd_lane_tone},
+	{"ms_lane_vad", 0, CMD_PRM, "Set a lane's audio-level trigger",
+	 cmd_lane_vad},
 	{"ms_src_reserve", 0, CMD_PRM, "Reserve a lane RTP receive port",
 	 cmd_src_reserve},
 	{"ms_bridge_addsrc", 0, CMD_PRM, "Activate a mediasoup RTP source",

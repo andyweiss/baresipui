@@ -25,6 +25,8 @@ describe('CtrlTcpTalktomeModuleController', () => {
     await controller.setTransmitMuted('studio', 'user-41', true);
     await controller.setTransmitGain('studio', 'user-41', 2);
     await controller.setTestTone('studio', 'user-41', 1000);
+    await controller.setVad('studio', 'user-41', -45);
+    await controller.setVad('studio', 'user-41', null);
     await expect(controller.reserveSource('studio', 'user-41', 'user-41/producer-1')).resolves.toEqual({
       localRecvPort: 51_000,
     });
@@ -47,6 +49,8 @@ describe('CtrlTcpTalktomeModuleController', () => {
       ['ms_bridge_tx_mute', 'studio user-41 on'],
       ['ms_lane_gain', 'studio user-41 2000'],
       ['ms_lane_tone', 'studio user-41 1000'],
+      ['ms_lane_vad', 'studio user-41 -45.0'],
+      ['ms_lane_vad', 'studio user-41 off'],
       ['ms_src_reserve', 'studio user-41 user-41/producer-1'],
       ['ms_bridge_addsrc', 'studio user-41/producer-1 127.0.0.1 50004 111 123456'],
       ['ms_src_gain', 'studio user-41/producer-1 500'],

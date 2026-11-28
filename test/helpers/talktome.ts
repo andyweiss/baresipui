@@ -253,6 +253,7 @@ export function makeBridgeHarness(
     setTransmitMuted: vi.fn(async () => undefined),
     setTransmitGain: vi.fn(async () => undefined),
     setTestTone: vi.fn(async () => undefined),
+    setVad: vi.fn(async () => undefined),
     reserveSource: vi.fn(async (_key: string, _lane: string, sourceId: string) => {
       order.push(`reserve:${sourceId}`);
       return { localRecvPort: 51_000 };

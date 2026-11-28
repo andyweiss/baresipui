@@ -148,6 +148,10 @@ interface PortRuntime {
   targetAudioStates: Map<string, TargetAudioState>;
   txGain?: number;
   toneHz?: number;
+  /** Threshold the module's audio-level trigger runs with; null = off. */
+  vadThreshold?: number | null;
+  /** The module reports trigger crossings itself (MS_TX_VAD). */
+  moduleVad: boolean;
   inputLevelDb?: number;
   lifecycleEvents: Array<{ event: string; detail?: string }>;
   lastError?: string;
@@ -321,7 +325,8 @@ export class TalktomeBridgeOrchestrator {
     if (!port || !Number.isFinite(levelDbfs)) return;
     port.inputLevelDb = levelDbfs;
     const trigger = userTrigger(port.port);
-    if (!trigger || trigger.mode !== 'audio-level') return;
+    // A module with its own 20 ms trigger reports crossings via updateVad.
+    if (!trigger || trigger.mode !== 'audio-level' || port.moduleVad) return;
     await this.enqueuePort(port, async () => {
       const current = userTrigger(port.port);
       if (!port.sessionId || !current || current.mode !== 'audio-level') return;
@@ -350,6 +355,37 @@ export class TalktomeBridgeOrchestrator {
           await this.applyDesiredPttSafely(port);
         });
       }, Math.max(0, dueAt - Date.now()));
+      port.vadTimer.unref?.();
+    });
+  }
+
+  /**
+   * The module's audio-level trigger crossed the Admin threshold (MS_TX_VAD).
+   * Talk opens at once; it closes after the hold time without speech.
+   */
+  async updateVad(key: string, lane: string, active: boolean): Promise<void> {
+    const port = this.portByLane(key, lane);
+    if (!port) return;
+    await this.enqueuePort(port, async () => {
+      if (!port.sessionId || userTrigger(port.port)?.mode !== 'audio-level') return;
+      if (active) {
+        if (port.vadTimer) clearTimeout(port.vadTimer);
+        port.vadTimer = undefined;
+        if (!port.talk.has('vad')) {
+          port.talk.set('vad', { kind: 'group' });
+          await this.applyDesiredPttSafely(port);
+        }
+        return;
+      }
+      if (!port.talk.has('vad') || port.vadTimer) return;
+      const generation = port.generation;
+      port.vadTimer = setTimeout(() => {
+        port.vadTimer = undefined;
+        void this.enqueuePort(port, async () => {
+          if (port.generation !== generation || !port.talk.delete('vad')) return;
+          await this.applyDesiredPttSafely(port);
+        });
+      }, this.vadHoldMs);
       port.vadTimer.unref?.();
     });
   }
@@ -397,6 +433,9 @@ export class TalktomeBridgeOrchestrator {
     const account = this.accounts.get(uri);
     const port = rule ? account?.ports.get(rule.port) : undefined;
     if (!rule || !port) return;
+    // GPIO keys a port only in talktome's External mode; Audio level and
+    // Always on are triggered by the audio itself.
+    if (userTrigger(port.port)?.mode !== 'external') return;
     const id = requireCallId(callId);
     await this.enqueuePort(port, () => this.applyGpioInput(port, rule, id, pressed));
   }
@@ -740,6 +779,7 @@ export class TalktomeBridgeOrchestrator {
       panelSettings: emptyPanelSettings(),
       targetAudioStates: new Map(),
       lifecycleEvents: [],
+      moduleVad: false,
     };
   }
 
@@ -829,10 +869,20 @@ export class TalktomeBridgeOrchestrator {
       await this.applyAllSourceGains(port);
     }
     if (next.kind === 'user') {
+      await this.applyVad(port);
       if (userTrigger(next)?.mode !== 'audio-level') {
         if (port.vadTimer) clearTimeout(port.vadTimer);
         port.vadTimer = undefined;
         port.talk.delete('vad');
+      }
+      if (userTrigger(next)?.mode !== 'external') {
+        for (const source of [...port.talk.keys()]) {
+          if (source.startsWith('gpio:')) port.talk.delete(source);
+        }
+        for (const source of [...port.locks.keys()]) {
+          if (source.startsWith('gpio:')) port.locks.delete(source);
+        }
+        port.tapStarts.clear();
       }
       this.syncAutoTalk(port);
       await this.applyDesiredPttSafely(port);
@@ -884,6 +934,8 @@ export class TalktomeBridgeOrchestrator {
         this.reportError(error, port.account.accountUri));
     }
     port.laneOpen = false;
+    port.vadThreshold = undefined;
+    port.moduleVad = false;
     port.sessionId = undefined;
     port.producerId = undefined;
     port.consumers.clear();
@@ -1244,6 +1296,7 @@ export class TalktomeBridgeOrchestrator {
         this.reportError(error, port.account.accountUri);
       }
     }
+    await this.applyVad(port);
     const tone = [400, 1000].includes(Number(port.port.testToneHz)) ? Number(port.port.testToneHz) : 0;
     if (tone !== (port.toneHz ?? 0)) {
       try {
@@ -1252,6 +1305,26 @@ export class TalktomeBridgeOrchestrator {
       } catch (error) {
         this.reportError(error, port.account.accountUri);
       }
+    }
+  }
+
+  /** Runs the module's audio-level trigger with the Admin threshold, or stops it. */
+  private async applyVad(port: PortRuntime): Promise<void> {
+    const trigger = userTrigger(port.port);
+    const threshold = trigger?.mode === 'audio-level' ? Number(trigger.thresholdDb) : null;
+    const wanted = threshold !== null && Number.isFinite(threshold)
+      ? Math.max(-96, Math.min(0, threshold))
+      : null;
+    if (port.vadThreshold === wanted) return;
+    try {
+      await this.options.module.setVad(port.account.key, port.portId, wanted);
+      port.vadThreshold = wanted;
+      port.moduleVad = wanted !== null;
+    } catch (error) {
+      // An older module without ms_lane_vad: fall back to 200 ms telemetry.
+      port.vadThreshold = wanted;
+      port.moduleVad = false;
+      this.reportError(error, port.account.accountUri);
     }
   }
 

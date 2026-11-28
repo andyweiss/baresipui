@@ -469,6 +469,11 @@ export class TalktomeBridgeRuntime {
         if (lane && Number.isFinite(dbfs)) await orchestrator.updateTxLevel(key, lane, dbfs);
         break;
       }
+      case 'MS_TX_VAD':
+        if (lane && typeof telemetry.payload.active === 'boolean') {
+          await orchestrator.updateVad(key, lane, telemetry.payload.active);
+        }
+        break;
       case 'MS_RX_LEVEL': {
         const sourceId = stringValue(telemetry.payload.producerId);
         if (lane && sourceId && typeof telemetry.payload.active === 'boolean') {

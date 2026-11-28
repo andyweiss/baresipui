@@ -210,6 +210,7 @@ int ms_lane_open(struct ms_context *ctx, const char *lane_id,
 	lane->tx_gain_permille = MS_GAIN_UNITY;
 	lane->tx_level_dbfs = MS_DBFS_FLOOR;
 	lane->tx_peak_dbfs = MS_DBFS_FLOOR;
+	lane->vad_level_dbfs = MS_DBFS_FLOOR;
 	list_append(&ctx->lanes, &lane->le, lane);
 	mtx_unlock(ctx->mutex);
 
@@ -354,6 +355,8 @@ static void lane_process_locked(struct ms_context *ctx, struct ms_lane *lane,
 	lane->tx_level_dbfs = ms_level_dbfs(pcm, sampc);
 	lane->tx_peak_dbfs = peak_dbfs(pcm, sampc);
 	lane->tx_last_frame_ms = now;
+	if (lane->tx_level_dbfs > lane->vad_level_dbfs)
+		lane->vad_level_dbfs = lane->tx_level_dbfs;
 
 	if (!lane->tx_ready || !lane->tx_rtp)
 		return;
@@ -616,6 +619,36 @@ int ms_tx_set_tone(struct ms_context *ctx, const char *lane_id, uint32_t hz,
 	if (lane->tone_hz != hz)
 		lane->tone_sample = 0;
 	lane->tone_hz = hz;
+	mtx_unlock(ctx->mutex);
+
+	mem_deref(lane);
+	return 0;
+}
+
+
+/*
+ * Audio-level trigger in the module: the telemetry timer checks every lane
+ * each MS_VAD_MS and reports a crossing of the threshold at once, so the
+ * control plane can open talk within a frame or two of speech starting.
+ */
+int ms_lane_set_vad(struct ms_context *ctx, const char *lane_id, bool enable,
+		    double threshold_dbfs)
+{
+	struct ms_lane *lane;
+	int err;
+
+	if (!ctx || threshold_dbfs < MS_DBFS_FLOOR || threshold_dbfs > 0.0)
+		return EINVAL;
+
+	lane = lane_get(ctx, lane_id, &err);
+	if (!lane)
+		return err;
+
+	mtx_lock(ctx->mutex);
+	lane->vad_enabled = enable;
+	lane->vad_threshold_dbfs = threshold_dbfs;
+	lane->vad_active_sent = false;
+	lane->vad_level_dbfs = MS_DBFS_FLOOR;
 	mtx_unlock(ctx->mutex);
 
 	mem_deref(lane);

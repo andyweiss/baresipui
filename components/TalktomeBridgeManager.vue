@@ -214,8 +214,13 @@
                 <svg class="h-4 w-4 shrink-0 text-gray-400" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M7 4l6 6-6 6" stroke="currentColor" stroke-width="1.8" fill="none" /></svg>
               </button>
               <button type="button" class="text-xs text-red-300 hover:text-red-200 sm:col-span-1" @click="drafts[account.uri].inputs.splice(index, 1)">Remove</button>
-              <p v-if="rule.talkTo === 'targets' && rule.targets.length && portMode(account.uri, rule.port) === 'external'" class="text-xs text-gray-400 sm:col-span-12">
-                External port: TalkToMe adds it to no conference by itself. To hear a conference it talks to, add the user to that conference in the Matrix.
+              <p v-if="portMode(account.uri, rule.port) && portMode(account.uri, rule.port) !== 'external'" class="text-xs text-amber-300 sm:col-span-12">
+                Inactive: this port is set to {{ modeLabel(portMode(account.uri, rule.port)!) }} in TalkToMe. GPIO keys a port only in
+                External API / Companion mode; switch it there to use this rule.
+              </p>
+              <p v-else-if="rule.talkTo === 'targets' && rule.targets.some(value => value.startsWith('conference:'))" class="text-xs text-gray-400 sm:col-span-12">
+                External mode makes the user a member of no conference. TalkToMe only delivers to the selected conferences
+                the user belongs to in the Matrix.
               </p>
             </div>
           </div>

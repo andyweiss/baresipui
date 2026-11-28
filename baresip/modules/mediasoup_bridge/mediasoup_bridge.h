@@ -30,6 +30,8 @@ enum {
 	MS_TONE_AMPLITUDE    = 4125,
 	MS_ERROR_SIZE        = 96,
 	MS_TELEMETRY_MS      = 200,
+	/* Audio-level trigger check: one mixer frame. */
+	MS_VAD_MS            = 20,
 	MS_KEEPALIVE_MS      = 1000,
 	MS_ACTIVITY_HOLD_MS  = 400,
 	MS_PROBE_INTERVAL_MS = 15,
@@ -185,6 +187,11 @@ struct ms_lane {
 	uint64_t tx_last_frame_ms;
 	double tx_level_dbfs;
 	double tx_peak_dbfs;
+	/* Audio-level trigger: loudest frame since the last check. */
+	bool vad_enabled;
+	bool vad_active_sent;
+	double vad_threshold_dbfs;
+	double vad_level_dbfs;
 	bool tx_active_sent;
 	bool rx_active_sent;
 	bool telemetry_initialized;
@@ -260,6 +267,8 @@ int ms_tx_set_gain(struct ms_context *ctx, const char *lane_id,
 		   uint32_t permille, bool *changed);
 int ms_tx_set_tone(struct ms_context *ctx, const char *lane_id,
 		   uint32_t hz, bool *changed);
+int ms_lane_set_vad(struct ms_context *ctx, const char *lane_id, bool enable,
+		    double threshold_dbfs);
 void ms_apply_gain(int16_t *sampv, size_t sampc, uint32_t permille);
 
 int ms_port_pool_init(uint16_t first, uint16_t last);

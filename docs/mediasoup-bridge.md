@@ -456,13 +456,18 @@ it talks to:
   its session is up.
 - **Audio level** (talktome trigger): talks to the talk group while the
   port's channel level (after the Admin input gain) is at or above the Admin
-  threshold; it releases 300 ms after the level drops.
+  threshold; it releases 300 ms after the level drops. The module checks the
+  threshold every 20 ms (`ms_lane_vad`, event `MS_TX_VAD`) so talk opens
+  right as speech starts; with an older module the bridge falls back to the
+  200 ms level telemetry.
 - **External API / Companion**: talktome's `api-talk-command` and the remote
   panel press, release and lock towards the target they name, or Reply. A
   Companion release that talktome marks `tapToLock` (the user's *Tap to lock*
   setting) latches instead of releasing.
-- **GPIO input rules** (baresipui): a GPI of the SIP device, sent as DTMF,
-  keys one port:
+- **GPIO input rules** (baresipui), only for ports in talktome's **External
+  API / Companion** mode — in Audio level and Always on the audio triggers,
+  and GPIO rules for such a port are inactive. A GPI of the SIP device, sent
+  as DTMF, keys one port:
   - `ptt` — talk while held;
   - `ptt-tap-lock` — talk while held; a tap shorter than 400 ms latches,
     the next press releases;
@@ -470,7 +475,8 @@ it talks to:
   - talk to the selected users/conferences (`targets`, one or more, picked
     from the port's talktome target list in a searchable dialog) or answer
     the last caller (`reply`).
-  GPIO presses work in every mode. A held GPI ends with the call that held it.
+  A held GPI ends with the call that held it; switching the port away from
+  External drops its GPIO talk and latches.
 
 A GPIO rule always names its own targets or Reply; it does not use the
 port's talk group from talktome Admin. **talktome delivers talk to a
@@ -517,6 +523,7 @@ ms_bridge_tx <key> <lane> <ip> <port> <pt> <ssrc>
 ms_bridge_tx_mute <key> <lane> on|off
 ms_lane_gain <key> <lane> <permille 0..100000>
 ms_lane_tone <key> <lane> 0|400|1000
+ms_lane_vad <key> <lane> <thresholdDb>|off       # 20 ms audio-level trigger
 ms_src_reserve <key> <lane> <sourceId>          # sourceId = <lane>/<producerId>
 ms_bridge_addsrc <key> <sourceId> <ip> <port> <pt> [ssrc]
 ms_src_gain <key> <sourceId> <permille>

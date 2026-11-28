@@ -53,6 +53,8 @@ export interface TalktomeModuleController {
   setTransmitGain(key: string, lane: string, gain: number): Promise<void>;
   /** talktome Admin test tone: 0 (off), 400 or 1000 Hz. */
   setTestTone(key: string, lane: string, hz: number): Promise<void>;
+  /** Audio-level trigger checked in the module every 20 ms; null turns it off. */
+  setVad(key: string, lane: string, thresholdDb: number | null): Promise<void>;
   reserveSource(key: string, lane: string, sourceId: string): Promise<ReservedModuleSource>;
   addSource(key: string, endpoint: ModuleSourceEndpoint): Promise<void>;
   removeSource(key: string, sourceId: string): Promise<void>;
@@ -150,6 +152,17 @@ export class CtrlTcpTalktomeModuleController implements TalktomeModuleController
       throw new Error('Test tone must be 0, 400 or 1000 Hz');
     }
     await this.command('ms_lane_tone', [contextKey(key), laneId(lane), String(hz)]);
+  }
+
+  async setVad(key: string, lane: string, thresholdDb: number | null): Promise<void> {
+    if (thresholdDb !== null && (!Number.isFinite(thresholdDb) || thresholdDb < -96 || thresholdDb > 0)) {
+      throw new Error('VAD threshold must be from -96 to 0 dB');
+    }
+    await this.command('ms_lane_vad', [
+      contextKey(key),
+      laneId(lane),
+      thresholdDb === null ? 'off' : thresholdDb.toFixed(1),
+    ]);
   }
 
   async reserveSource(
