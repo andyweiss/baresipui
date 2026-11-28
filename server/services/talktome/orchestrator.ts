@@ -1086,8 +1086,11 @@ export class TalktomeBridgeOrchestrator {
         if (!user) break;
         const payload = event.payload as BridgeIncomingTalkStatePayload;
         port.incomingTalkActive = Boolean(payload.state?.addressedNow?.length);
-        port.replyTarget = replyTargetFromEntry(payload.state?.replyTarget);
+        const reply = replyTargetFromEntry(payload.state?.replyTarget);
+        const replyChanged = JSON.stringify(reply) !== JSON.stringify(port.replyTarget);
+        port.replyTarget = reply;
         await this.updateActiveTally(port);
+        if (replyChanged) this.emitStatus(port.account);
         // A held Reply follows the newest caller.
         if ([...port.talk.values(), ...port.locks.values()].some((sel) => sel.kind === 'reply')) {
           await this.applyDesiredPttSafely(port);
@@ -1800,6 +1803,7 @@ export class TalktomeBridgeOrchestrator {
       pttLive: port.pttLive,
       pttLocked: port.locks.size > 0,
       receiving: port.activeTally,
+      ...(port.replyTarget ? { replyTarget: { ...port.replyTarget } } : {}),
       ...(port.inputLevelDb === undefined ? {} : { inputLevelDb: port.inputLevelDb }),
       eventTransport: port.eventTransport,
       ...(port.lastError || port.warning ? { lastError: port.lastError ?? port.warning } : {}),

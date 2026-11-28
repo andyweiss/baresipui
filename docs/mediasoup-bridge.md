@@ -473,9 +473,14 @@ it talks to:
   GPIO presses work in every mode. A held GPI ends with the call that held it.
 
 A GPIO rule always names its own targets or Reply; it does not use the
-port's talk group from talktome Admin. talktome joins a bridge user to its
-conferences only for Audio level and Always on; for an External port, add the
-user to the conferences it talks to in the talktome Matrix to hear them.
+port's talk group from talktome Admin. **talktome delivers talk to a
+conference only when the bridge user is a member of it** — through the talk
+targets of an Audio level / Always on trigger in Admin, or in the talktome
+Matrix — and silently drops the other conferences of a multi-target press
+(users are always reached). The target dialog marks the conferences the port
+is surely a member of; give the others a Matrix membership. The port status
+shows the last caller (*Reply → …*) as talktome reported it; Reply has
+nothing to talk to until someone has called the port.
 
 Lock state is reported as `lockActive` in talk-state. If a producer remains
 paused, SIP audio can be healthy while the conference hears nothing.

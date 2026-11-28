@@ -165,6 +165,9 @@
                         </span>
                         <span v-if="portStatus(account.uri, port.id)?.receiving" class="rounded bg-green-700 px-1.5 py-0.5 text-xs text-white">Receiving</span>
                       </div>
+                      <p v-if="portStatus(account.uri, port.id)?.replyTarget" class="mt-1 text-xs text-gray-400">
+                        Reply → {{ targetNames(port, [portStatus(account.uri, port.id)!.replyTarget!]) }}
+                      </p>
                       <p v-for="issue in port.issues" :key="issue" class="mt-1 text-xs text-red-300">{{ issue }}</p>
                       <p v-if="portStatus(account.uri, port.id)?.lastError" class="mt-1 break-words text-xs text-amber-300">
                         {{ portStatus(account.uri, port.id)?.lastError }}
@@ -309,6 +312,10 @@
             </button>
             <template v-for="group in pickerGroups" :key="group.label">
               <p v-if="group.items.length" class="mt-3 px-3 pb-1 text-xs font-semibold uppercase tracking-wide text-gray-500">{{ group.label }}</p>
+              <p v-if="group.label === 'Conferences' && group.items.length" class="px-3 pb-1 text-xs text-gray-500">
+                TalkToMe delivers to a conference only when the user is a member: through its Audio level / Always on
+                talk targets in Admin, or in the Matrix.
+              </p>
               <button
                 v-for="target in group.items"
                 :key="`${target.type}:${target.id}`"
@@ -323,6 +330,11 @@
                   aria-hidden="true"
                 >{{ picker.selected.includes(`${target.type}:${target.id}`) ? '✓' : '' }}</span>
                 <span class="flex-1 truncate">{{ target.name }}</span>
+                <span
+                  v-if="target.type === 'conference'"
+                  class="shrink-0 text-xs"
+                  :class="pickerMember(target) ? 'text-green-400' : 'text-amber-300/80'"
+                >{{ pickerMember(target) ? 'member' : 'needs Matrix membership' }}</span>
               </button>
             </template>
             <p v-if="!pickerGroups.some(group => group.items.length)" class="px-3 py-4 text-sm text-gray-500">No match.</p>
@@ -446,6 +458,19 @@ function openTargetPicker(uri: string, index: number) {
     selected: rule.talkTo === 'targets' ? [...rule.targets] : [],
   };
   void nextTick(() => pickerSearch.value?.focus());
+}
+
+/**
+ * Conferences the port is surely a member of: talktome joins it to the talk
+ * targets of an Audio level / Always on trigger. Matrix membership is not
+ * visible to the bridge.
+ */
+function pickerMember(target: { type: string; id: number }): boolean {
+  const current = picker.value;
+  const rule = current && drafts[current.uri]?.inputs[current.index];
+  const port = current && rule ? portsFor(current.uri).find(entry => entry.id === rule.port) : undefined;
+  if (!port?.trigger || port.trigger.mode === 'external') return false;
+  return port.trigger.targets.some(entry => entry.type === target.type && entry.id === target.id);
 }
 
 function closeTargetPicker() {

@@ -285,6 +285,7 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
       payload: { state: { addressedNow: [], replyTarget: { targetType: 'user', targetId: 77, replyTargetType: 'user', replyTargetId: 77, at: 1 } } },
     });
     await settleAsync();
+    expect(orchestrator.getStatus(ACCOUNT_URI)!.ports[0].replyTarget).toEqual({ type: 'user', id: 77 });
     await orchestrator.gpioInput(ACCOUNT_URI, 'call-1', 1, true);
     expect(harness.api.setTalkState).toHaveBeenLastCalledWith('session-user-41', {
       talking: true, targets: [{ type: 'user', id: 77 }], lockActive: false,

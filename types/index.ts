@@ -134,6 +134,8 @@ export interface TalktomeBridgePortStatus {
   pttLive: boolean;
   pttLocked: boolean;
   receiving: boolean;
+  /** Last caller as talktome reported it; what Reply talks to. */
+  replyTarget?: TalktomeTarget;
   inputLevelDb?: number;
   eventTransport: 'sse' | 'poll' | 'disconnected';
   lastError?: string;
