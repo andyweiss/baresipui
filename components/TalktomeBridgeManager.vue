@@ -69,16 +69,6 @@
     <div v-if="actionError" role="alert" class="rounded-lg border border-red-700 bg-red-900/30 px-4 py-3 text-sm text-red-200">{{ actionError }}</div>
     <div v-if="actionMessage" role="status" class="rounded-lg border border-green-700 bg-green-900/30 px-4 py-3 text-sm text-green-200">{{ actionMessage }}</div>
 
-    <div v-if="featureEnabled === true" class="rounded-lg border border-blue-800/70 bg-blue-950/40 px-4 py-3 text-sm text-blue-100">
-      <p class="font-medium">Routing is configured in TalkToMe Admin.</p>
-      <p class="mt-1 text-blue-200/80">
-        Each exposed SIP account appears as an input and an output device with channel 1 and 2. In
-        TalkToMe Admin → Users / Feeds → Bridge, pick this bridge, the SIP device and Ch 1, Ch 2 or
-        Ch 1/2 for each user or feed, plus its talk mode, targets and levels. Two users on Ch 1 and
-        Ch 2 split a stereo SIP call into two conferences.
-      </p>
-    </div>
-
     <div v-if="featureEnabled === true" class="space-y-4">
       <p v-if="!configuredAccounts.length" class="text-sm text-gray-400">No SIP accounts configured.</p>
 

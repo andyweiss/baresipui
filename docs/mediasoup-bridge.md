@@ -1,5 +1,8 @@
 # talktome mediasoup bridge
 
+> Setting it up for the first time? Start with the
+> [user guide](talktome-bridge-guide.md). This page is the technical reference.
+
 The optional `mediasoup_bridge` module connects SIP calls handled by baresip
 to talktome through talktome's Bridge Plain-RTP API. The app is the control
 plane; baresip and the C module are the audio/RTP data plane.

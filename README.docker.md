@@ -98,7 +98,8 @@ Exposed accounts and their GPIO rules are stored in
 gitignored. Keep Bridge API tokens in protected runtime
 environment/secret storage, never in the JSON or repository.
 
-See [talktome mediasoup bridge setup and operations](docs/mediasoup-bridge.md)
+See the [Talktome Bridge user guide](docs/talktome-bridge-guide.md) for day-to-day setup and
+[talktome mediasoup bridge setup and operations](docs/mediasoup-bridge.md)
 for provisioning, network/NAT planning, UI configuration, PTT/tally behavior,
 failure isolation, and troubleshooting.
 
