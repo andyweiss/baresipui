@@ -12,6 +12,7 @@ set(MODULES_DETECTED ${MODULES_DETECTED} PARENT_SCOPE)
 set(SRCS
   module.c
   audio.c
+  lane.c
   rtp.c
   commands.c
 )

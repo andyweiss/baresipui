@@ -1,99 +1,105 @@
-import type { BridgeAudioDevice, BridgeInventory } from './types';
-
-/** Virtual capture path: SIP call audio toward talktome (producer / TX). */
-export const VIRTUAL_BRIDGE_INPUT_ID = 'baresip-sip-tx';
-
-/** Virtual playback path: talktome audio toward the SIP call (consumer / RX). */
-export const VIRTUAL_BRIDGE_OUTPUT_ID = 'baresip-sip-rx';
-
-const STEREO_PAIR = {
-  label: '1/2',
-  left_channel: 1,
-  right_channel: 2,
-} as const;
+import type { TalktomeAccountMapping } from '../talktome-bridge-config';
+import type {
+  BridgeAudioChannelPair,
+  BridgeAudioDevice,
+  BridgeInventory,
+  BridgePortDeviceSelection,
+} from './types';
 
 /**
- * Synthetic inventory for the SIP mediasoup bridge. talktome Admin expects
- * announced input/output devices that match each bridge endpoint assignment;
- * without them an otherwise healthy bridge shows "Device missing".
+ * Every exposed SIP account appears in talktome Admin as two devices with
+ * two channels each: an input (SIP caller toward talktome) and an output
+ * (talktome toward the SIP caller). Admin picks per talktome user or feed
+ * which device and which channel(s) it uses; ch1 and ch2 of a stereo codec
+ * can therefore serve two users and two conferences at once.
  */
-export function buildVirtualBridgeInventory(host: string): BridgeInventory {
-  const devices: BridgeAudioDevice[] = [
-    {
-      id: VIRTUAL_BRIDGE_INPUT_ID,
-      name: 'Baresip SIP to TalkToMe',
-      direction: 'input',
-      is_default: true,
-      max_channels: 2,
-      supports_48k: true,
-      channel_pairs: [{ ...STEREO_PAIR }],
-    },
-    {
-      id: VIRTUAL_BRIDGE_OUTPUT_ID,
-      name: 'TalkToMe to Baresip SIP',
-      direction: 'output',
-      is_default: true,
-      max_channels: 2,
-      supports_48k: true,
-      channel_pairs: [{ ...STEREO_PAIR }],
-    },
-  ];
-  return {
-    host: host.trim() || 'baresip',
-    devices,
-  };
+const DEVICE_PREFIX = 'baresip:';
+
+/** Device names from older baresipui releases, kept only for diagnostics. */
+export const LEGACY_VIRTUAL_DEVICE_IDS = new Set(['baresip-sip-tx', 'baresip-sip-rx']);
+
+/** talktome's virtual "no device" selection. */
+export const BRIDGE_NONE_DEVICE = 'bridge:none';
+
+const CHANNEL_PAIRS: readonly BridgeAudioChannelPair[] = Object.freeze([
+  { label: 'Ch 1', left_channel: 1, right_channel: 1 },
+  { label: 'Ch 2', left_channel: 2, right_channel: 2 },
+  { label: 'Ch 1/2 (stereo)', left_channel: 1, right_channel: 2 },
+]);
+
+export function inputDeviceId(key: string): string {
+  return `${DEVICE_PREFIX}${key}:in`;
 }
 
-export function virtualBridgeDeviceSelection(): {
-  inputDevice: string;
-  inputLeftChannel: number;
-  inputRightChannel: number;
-  outputDevice: string;
-  outputLeftChannel: number;
-  outputRightChannel: number;
-} {
-  return {
-    inputDevice: VIRTUAL_BRIDGE_INPUT_ID,
-    inputLeftChannel: 1,
-    inputRightChannel: 2,
-    outputDevice: VIRTUAL_BRIDGE_OUTPUT_ID,
-    outputLeftChannel: 1,
-    outputRightChannel: 2,
-  };
+export function outputDeviceId(key: string): string {
+  return `${DEVICE_PREFIX}${key}:out`;
 }
 
-export function virtualBridgeInputDeviceSelection(): {
-  inputDevice: string;
-  inputLeftChannel: number;
-  inputRightChannel: number;
-} {
-  return {
-    inputDevice: VIRTUAL_BRIDGE_INPUT_ID,
-    inputLeftChannel: 1,
-    inputRightChannel: 2,
-  };
+/** Account key and direction of one of our device ids. */
+export function parseDeviceId(
+  deviceId: string | undefined | null,
+): { key: string; direction: 'input' | 'output' } | undefined {
+  if (typeof deviceId !== 'string' || !deviceId.startsWith(DEVICE_PREFIX)) return undefined;
+  const match = /^baresip:([A-Za-z0-9_.-]+):(in|out)$/.exec(deviceId);
+  if (!match) return undefined;
+  return { key: match[1], direction: match[2] === 'in' ? 'input' : 'output' };
 }
 
-export function usesVirtualBridgeDevices(port: {
-  input?: { deviceId: string; leftChannel: number; rightChannel: number };
-  output?: { deviceId: string; leftChannel: number; rightChannel: number } | null;
-}): boolean {
-  return (
-    port.input?.deviceId === VIRTUAL_BRIDGE_INPUT_ID &&
-    port.input.leftChannel === 1 &&
-    port.input.rightChannel === 2 &&
-    port.output?.deviceId === VIRTUAL_BRIDGE_OUTPUT_ID &&
-    port.output.leftChannel === 1 &&
-    port.output.rightChannel === 2
-  );
+export function buildBridgeInventory(
+  host: string,
+  accounts: Array<[string, TalktomeAccountMapping]>,
+): BridgeInventory {
+  const devices: BridgeAudioDevice[] = [];
+  for (const [, account] of accounts) {
+    devices.push(
+      {
+        id: inputDeviceId(account.key),
+        name: `${account.label} (SIP → Talktome)`,
+        direction: 'input',
+        is_default: false,
+        max_channels: 2,
+        supports_48k: true,
+        channel_pairs: CHANNEL_PAIRS.map((pair) => ({ ...pair })),
+      },
+      {
+        id: outputDeviceId(account.key),
+        name: `${account.label} (Talktome → SIP)`,
+        direction: 'output',
+        is_default: false,
+        max_channels: 2,
+        supports_48k: true,
+        channel_pairs: CHANNEL_PAIRS.map((pair) => ({ ...pair })),
+      },
+    );
+  }
+  return { host: host.trim() || 'baresip', devices };
 }
 
-export function usesVirtualBridgeInputDevice(port: {
-  input?: { deviceId: string; leftChannel: number; rightChannel: number };
-}): boolean {
-  return (
-    port.input?.deviceId === VIRTUAL_BRIDGE_INPUT_ID &&
-    port.input.leftChannel === 1 &&
-    port.input.rightChannel === 2
-  );
+/**
+ * Channel pair of a selection on one of our devices, or null when the port
+ * uses no device in that direction. Throws for a selection talktome would
+ * not produce (out-of-range or non-adjacent channels).
+ */
+export function channelSelection(
+  selection: BridgePortDeviceSelection | null | undefined,
+): [number, number] | null {
+  if (!selection || !selection.deviceId || selection.deviceId === BRIDGE_NONE_DEVICE) {
+    return null;
+  }
+  const left = Number(selection.leftChannel);
+  const right = Number(selection.rightChannel);
+  if (
+    !Number.isInteger(left) ||
+    !Number.isInteger(right) ||
+    left < 1 ||
+    left > 2 ||
+    right < 1 ||
+    right > 2 ||
+    (left !== right && right !== left + 1)
+  ) {
+    throw new Error(
+      `Channels ${selection.leftChannel}/${selection.rightChannel} are not available on a SIP bridge device`,
+    );
+  }
+  return [left, right];
 }

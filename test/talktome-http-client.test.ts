@@ -4,7 +4,7 @@ import {
   TalktomeBridgeHttpClient,
   normalizeTalktomeBaseUrl,
 } from '~/server/services/talktome/http-client';
-import { makeFeedPort, makeMapping, makeUserPort } from './helpers/talktome';
+import { makeFeedPort, makeUserPort } from './helpers/talktome';
 
 function jsonResponse(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), {
@@ -51,11 +51,10 @@ describe('TalktomeBridgeHttpClient', () => {
   });
 
   it('announces at the exact path/body with bearer auth and adopts the returned token', async () => {
-    const mapping = makeMapping();
     const config = {
       bridgeId: 'bridge-main',
       revision: 'r1',
-      ports: [makeUserPort(mapping)],
+      ports: [makeUserPort({ userId: 41 })],
     };
     const announceBody = {
       bridgeId: 'bridge-main',
@@ -122,11 +121,10 @@ describe('TalktomeBridgeHttpClient', () => {
   });
 
   it('captures optional appVersion from announce and health responses', async () => {
-    const mapping = makeMapping();
     const config = {
       bridgeId: 'bridge-main',
       revision: 'r1',
-      ports: [makeUserPort(mapping)],
+      ports: [makeUserPort({ userId: 41 })],
     };
     const fetchMock = vi
       .fn()
@@ -263,9 +261,8 @@ describe('TalktomeBridgeHttpClient', () => {
   });
 
   it('uses exact session, producer, talk-state, and deletion paths and bodies', async () => {
-    const mapping = makeMapping();
     const responses = [
-      { sessionId: 'session-1', port: makeUserPort(mapping) },
+      { sessionId: 'session-1', port: makeUserPort({ userId: 41 }) },
       {
         id: 'transport-1',
         ip: '127.0.0.1',
@@ -290,7 +287,7 @@ describe('TalktomeBridgeHttpClient', () => {
       fetch: fetchMock as typeof fetch,
     });
 
-    await client.createSession('bridge-main', { userId: 41 });
+    await client.createSession('bridge-main', { portId: 'user-41' });
     await client.createPlainSendTransport('session-1');
     await client.createProducer('session-1', 111, 999);
     await client.resumeProducer('session-1', 'producer/1');
@@ -311,7 +308,7 @@ describe('TalktomeBridgeHttpClient', () => {
       [
         'POST',
         'https://bridge.test/api/v1/bridge/sessions',
-        { bridgeId: 'bridge-main', userId: 41 },
+        { bridgeId: 'bridge-main', portId: 'user-41' },
       ],
       [
         'POST',
@@ -345,28 +342,72 @@ describe('TalktomeBridgeHttpClient', () => {
     ]);
   });
 
-  it('creates feed sessions with feedId request bodies', async () => {
-    const feedMapping = makeMapping({
-      endpointKind: 'feed',
-      key: 'feed-3',
-      talktomeFeedId: 3,
-      target: null,
-    });
-    const fetchMock = vi.fn(async () =>
-      jsonResponse({ sessionId: 'session-feed-3', port: makeFeedPort(feedMapping) }),
+  it('creates feed sessions by port id and posts port status and disconnect', async () => {
+    const fetchMock = vi.fn(async (url: string) =>
+      jsonResponse(String(url).endsWith('/sessions')
+        ? { sessionId: 'session-feed-3', port: makeFeedPort(3) }
+        : { ok: true }),
     );
     const client = new TalktomeBridgeHttpClient({
       baseUrl: 'https://bridge.test',
       token: 'token',
-      fetch: fetchMock as typeof fetch,
+      fetch: fetchMock as unknown as typeof fetch,
     });
 
-    await client.createSession('bridge-main', { feedId: 3 });
+    await client.createSession('bridge-main', { portId: 'feed-3' });
+    await client.postStatus('bridge-main', { ports: { 'feed:3': { state: 'Connected' } } });
+    await client.disconnect('bridge-main');
+    await expect(client.createSession('bridge-main', { portId: 'port-3' })).rejects.toThrow('portId');
 
-    expect(bodyOf(fetchMock.mock.calls[0][1] as RequestInit)).toEqual({
-      bridgeId: 'bridge-main',
-      feedId: 3,
+    expect(
+      fetchMock.mock.calls.map(([url, init]) => [(init as RequestInit).method, url, bodyOf(init as RequestInit)]),
+    ).toEqual([
+      ['POST', 'https://bridge.test/api/v1/bridge/sessions', { bridgeId: 'bridge-main', portId: 'feed-3' }],
+      ['POST', 'https://bridge.test/api/v1/bridge/bridge-main/status', { ports: { 'feed:3': { state: 'Connected' } } }],
+      ['POST', 'https://bridge.test/api/v1/bridge/bridge-main/disconnect', {}],
+    ]);
+  });
+
+  it('falls back to the configured key when the adopted bridge token is rejected', async () => {
+    const announced = {
+      bridge: { id: 'bridge-main' },
+      bridgeToken: 'bridge-token-1',
+      config: { bridgeId: 'bridge-main', revision: 'r1', ports: [] },
+    };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(announced))
+      .mockResolvedValueOnce(jsonResponse({ error: 'Unauthorized' }, 401))
+      .mockResolvedValueOnce(jsonResponse({ ...announced, bridgeToken: 'bridge-token-2' }));
+    const client = new TalktomeBridgeHttpClient({
+      baseUrl: 'https://bridge.test',
+      token: 'api-key',
+      fetch: fetchMock as unknown as typeof fetch,
     });
+    const request = { bridgeId: 'bridge-main', platform: 'test', inventory: { host: 'x', devices: [] } };
+    await client.announce(request);
+    await client.announce(request);
+
+    const auth = fetchMock.mock.calls.map(([, init]) => new Headers((init as RequestInit).headers).get('authorization'));
+    expect(auth).toEqual(['Bearer api-key', 'Bearer bridge-token-1', 'Bearer api-key']);
+  });
+
+  it('ignores control events this bridge does not know instead of failing the batch', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({
+        events: [
+          { id: '1', event: 'future-event', payload: {}, at: 'now' },
+          { id: '2', event: 'panel-state-request', payload: {}, at: 'now' },
+        ],
+      }),
+    );
+    const client = new TalktomeBridgeHttpClient({
+      baseUrl: 'https://bridge.test',
+      token: 'token',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+    await expect(client.pollEvents('session-1')).resolves.toEqual([
+      { id: '2', event: 'panel-state-request', payload: {}, at: 'now' },
+    ]);
   });
 
   it('surfaces HTTP and response-shape failures as structured BridgeHttpError values', async () => {

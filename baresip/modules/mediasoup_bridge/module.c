@@ -17,6 +17,7 @@ struct ms_port_pool ms_port_pool;
 struct sa ms_bind_addr;
 
 static struct tmr telemetry_tmr;
+static struct tmr vad_tmr;
 
 
 static void context_destructor(void *arg)
@@ -33,8 +34,9 @@ static void context_destructor(void *arg)
 
 	list_flush(&ctx->sources);
 	ms_context_detach_callers(ctx);
-	ctx->tx_rtp = mem_deref(ctx->tx_rtp);
+	/* Stop the mixer clock before releasing the lanes it drives. */
 	ms_context_audio_close(ctx);
+	list_flush(&ctx->lanes);
 	ctx->pairing_mutex = mem_deref(ctx->pairing_mutex);
 	ctx->mutex = mem_deref(ctx->mutex);
 }
@@ -131,11 +133,10 @@ static int context_alloc(struct ms_context **ctxp, const char *key)
 
 	ctx->mix_local_callers = true;
 	ctx->bitrate_bps = MS_BITRATE_DEFAULT;
-	ctx->tx_gain_permille = MS_GAIN_UNITY;
-	ctx->tx_level_dbfs = MS_DBFS_FLOOR;
 	str_ncpy(ctx->key, key, sizeof(ctx->key));
 	list_init(&ctx->callers);
 	list_init(&ctx->sources);
+	list_init(&ctx->lanes);
 
 	err = mutex_alloc(&ctx->mutex);
 	if (err)
@@ -267,40 +268,57 @@ static bool source_is_active(const struct ms_source *src, uint64_t now)
 }
 
 
+struct lane_telemetry {
+	char id[MS_LANE_SIZE];
+	uint64_t tx_packets;
+	double tx_level;
+	bool tx_muted;
+	bool tx_active;
+	bool emit_tx;
+	bool rx_active;
+};
+
+
 static void telemetry_context(struct ms_context *ctx, uint64_t now)
 {
 	struct le *le;
 	struct ms_source **sourcev = NULL;
+	struct lane_telemetry lanev[MS_MAX_LANES];
 	char error[MS_ERROR_SIZE];
 	size_t source_count;
 	size_t source_index = 0;
+	size_t lane_count = 0;
 	size_t i;
+	size_t j;
 	int error_number;
 	uint64_t error_generation;
 	uint64_t error_emitted;
-	uint64_t tx_packets;
-	double tx_level;
-	bool tx_muted;
-	bool tx_ready;
-	bool tx_active;
-	bool emit_tx;
-	bool rx_active = false;
-	bool emit_rx_active;
+	bool have_callers;
+
+	memset(lanev, 0, sizeof(lanev));
 
 	mtx_lock(ctx->mutex);
-	tx_packets = ctx->tx_packets;
-	tx_level = ctx->tx_level_dbfs;
-	tx_muted = ctx->tx_muted;
-	tx_ready = ctx->tx_ready;
-	tx_active = ctx->tx_last_frame_ms &&
-		    now - ctx->tx_last_frame_ms <= MS_ACTIVITY_HOLD_MS &&
-		    tx_level > MS_ACTIVITY_DBFS;
-	emit_tx = (tx_ready || list_count(&ctx->callers)) &&
-		  now - ctx->tx_telemetry_ms >= MS_TELEMETRY_MS;
-	if (emit_tx) {
-		ctx->tx_telemetry_ms = now;
-		ctx->tx_active_sent = tx_active;
-		ctx->telemetry_initialized = true;
+	have_callers = list_count(&ctx->callers) > 0;
+	for (le = ctx->lanes.head; le && lane_count < MS_MAX_LANES;
+	     le = le->next) {
+		struct ms_lane *lane = le->data;
+		struct lane_telemetry *t = &lanev[lane_count++];
+
+		str_ncpy(t->id, lane->id, sizeof(t->id));
+		t->tx_packets = lane->tx_packets;
+		t->tx_level = lane->tx_level_dbfs;
+		t->tx_muted = lane->tx_muted;
+		t->tx_active = lane->tx_last_frame_ms &&
+			       now - lane->tx_last_frame_ms <=
+				       MS_ACTIVITY_HOLD_MS &&
+			       t->tx_level > MS_ACTIVITY_DBFS;
+		t->emit_tx = lane->in_left &&
+			     (lane->tx_ready || have_callers) &&
+			     now - lane->tx_telemetry_ms >= MS_TELEMETRY_MS;
+		if (t->emit_tx) {
+			lane->tx_telemetry_ms = now;
+			lane->tx_active_sent = t->tx_active;
+		}
 	}
 	error_generation = ctx->error_generation;
 	error_emitted = ctx->error_emitted_generation;
@@ -321,13 +339,18 @@ static void telemetry_context(struct ms_context *ctx, uint64_t now)
 		return;
 	}
 
-	if (emit_tx) {
+	for (i = 0; i < lane_count; ++i) {
+		const struct lane_telemetry *t = &lanev[i];
+
+		if (!t->emit_tx)
+			continue;
 		module_event("mediasoup_bridge", "MS_TX_ACTIVE", NULL, NULL,
-			     "{\"key\":\"%s\",\"active\":%s,\"muted\":%s,"
+			     "{\"key\":\"%s\",\"lane\":\"%s\","
+			     "\"active\":%s,\"muted\":%s,"
 			     "\"dbfs\":%.1f,\"packets\":%llu}",
-			     ctx->key, tx_active ? "true" : "false",
-			     tx_muted ? "true" : "false", tx_level,
-			     (unsigned long long)tx_packets);
+			     ctx->key, t->id, t->tx_active ? "true" : "false",
+			     t->tx_muted ? "true" : "false", t->tx_level,
+			     (unsigned long long)t->tx_packets);
 	}
 
 	for (i = 0; i < source_index; ++i) {
@@ -335,7 +358,10 @@ static void telemetry_context(struct ms_context *ctx, uint64_t now)
 		const bool active = source_is_active(src, now);
 
 		ms_source_keepalive(src, now);
-		rx_active |= active;
+		for (j = 0; j < lane_count; ++j) {
+			if (!str_cmp(lanev[j].id, src->lane_id))
+				lanev[j].rx_active |= active;
+		}
 
 		if (src->active && src->last_rx_ms &&
 		    now - src->last_rx_ms <= MS_KEEPALIVE_MS &&
@@ -343,32 +369,48 @@ static void telemetry_context(struct ms_context *ctx, uint64_t now)
 			src->telemetry_ms = now;
 			module_event(
 				"mediasoup_bridge", "MS_RX_LEVEL", NULL, NULL,
-				"{\"key\":\"%s\",\"producerId\":\"%s\","
+				"{\"key\":\"%s\",\"lane\":\"%s\","
+				"\"producerId\":\"%s\","
 				"\"active\":%s,\"dbfs\":%.1f,\"packets\":%llu}",
-				ctx->key, src->producer_id,
+				ctx->key, src->lane_id, src->producer_id,
 				active ? "true" : "false", src->level_dbfs,
 				(unsigned long long)src->rx_packets);
 		}
 	}
 
-	mtx_lock(ctx->mutex);
-	emit_rx_active = !ctx->telemetry_initialized ||
-			 rx_active != ctx->rx_active_sent ||
-			 now - ctx->rx_telemetry_ms >= MS_KEEPALIVE_MS;
-	if (emit_rx_active) {
-		ctx->rx_active_sent = rx_active;
-		ctx->rx_telemetry_ms = now;
-		ctx->telemetry_initialized = true;
+	for (i = 0; i < lane_count; ++i) {
+		struct lane_telemetry *t = &lanev[i];
+		struct ms_lane *lane;
+		bool emit = false;
+
+		mtx_lock(ctx->mutex);
+		lane = ms_lane_find(ctx, t->id);
+		if (lane && lane->out_left) {
+			emit = !lane->telemetry_initialized ||
+			       t->rx_active != lane->rx_active_sent ||
+			       now - lane->rx_telemetry_ms >= MS_KEEPALIVE_MS;
+			if (emit) {
+				lane->rx_active_sent = t->rx_active;
+				lane->rx_telemetry_ms = now;
+				lane->telemetry_initialized = true;
+			}
+		}
+		mtx_unlock(ctx->mutex);
+
+		if (emit) {
+			module_event("mediasoup_bridge", "MS_RX_ACTIVE", NULL,
+				     NULL,
+				     "{\"key\":\"%s\",\"lane\":\"%s\","
+				     "\"active\":%s}",
+				     ctx->key, t->id,
+				     t->rx_active ? "true" : "false");
+		}
 	}
+
+	mtx_lock(ctx->mutex);
 	if (error_generation != error_emitted)
 		ctx->error_emitted_generation = error_generation;
 	mtx_unlock(ctx->mutex);
-
-	if (emit_rx_active) {
-		module_event("mediasoup_bridge", "MS_RX_ACTIVE", NULL, NULL,
-			     "{\"key\":\"%s\",\"active\":%s}",
-			     ctx->key, rx_active ? "true" : "false");
-	}
 
 	if (error_generation != error_emitted)
 		ms_emit_error(ctx->key, error, error_number);
@@ -376,6 +418,88 @@ static void telemetry_context(struct ms_context *ctx, uint64_t now)
 	for (i = 0; i < source_index; ++i)
 		mem_deref(sourcev[i]);
 	mem_deref(sourcev);
+}
+
+
+struct vad_report {
+	char lane[MS_LANE_SIZE];
+	bool active;
+	double dbfs;
+};
+
+
+static void vad_context(struct ms_context *ctx)
+{
+	struct vad_report reportv[MS_MAX_LANES];
+	size_t count = 0;
+	struct le *le;
+	size_t i;
+
+	mtx_lock(ctx->mutex);
+	for (le = ctx->lanes.head; le && count < MS_MAX_LANES; le = le->next) {
+		struct ms_lane *lane = le->data;
+		bool active;
+
+		if (!lane->vad_enabled || lane->closing)
+			continue;
+		active = lane->vad_level_dbfs >= lane->vad_threshold_dbfs;
+		if (active != lane->vad_active_sent) {
+			lane->vad_active_sent = active;
+			str_ncpy(reportv[count].lane, lane->id,
+				 sizeof(reportv[count].lane));
+			reportv[count].active = active;
+			reportv[count].dbfs = lane->vad_level_dbfs;
+			++count;
+		}
+		lane->vad_level_dbfs = MS_DBFS_FLOOR;
+	}
+	mtx_unlock(ctx->mutex);
+
+	for (i = 0; i < count; ++i) {
+		module_event("mediasoup_bridge", "MS_TX_VAD", NULL, NULL,
+			     "{\"key\":\"%s\",\"lane\":\"%s\","
+			     "\"active\":%s,\"dbfs\":%.1f}",
+			     ctx->key, reportv[i].lane,
+			     reportv[i].active ? "true" : "false",
+			     reportv[i].dbfs);
+	}
+}
+
+
+/* Reused every tick: the trigger check runs 50 times a second. */
+static struct ms_context **vad_contextv;
+static size_t vad_capacity;
+
+
+static void vad_handler(void *arg)
+{
+	struct le *le;
+	size_t count = 0;
+	size_t i;
+	(void)arg;
+
+	tmr_start(&vad_tmr, MS_VAD_MS, vad_handler, NULL);
+
+	mtx_lock(ms_contexts_mutex);
+	if (list_count(&ms_contexts) > vad_capacity) {
+		const size_t capacity = list_count(&ms_contexts) + 8;
+		/* Allocates on the first call, grows afterwards. */
+		struct ms_context **grown = mem_reallocarray(
+			vad_contextv, capacity, sizeof(*vad_contextv), NULL);
+
+		if (grown) {
+			vad_contextv = grown;
+			vad_capacity = capacity;
+		}
+	}
+	for (le = ms_contexts.head; le && count < vad_capacity; le = le->next)
+		vad_contextv[count++] = mem_ref(le->data);
+	mtx_unlock(ms_contexts_mutex);
+
+	for (i = 0; i < count; ++i) {
+		vad_context(vad_contextv[i]);
+		vad_contextv[i] = mem_deref(vad_contextv[i]);
+	}
 }
 
 
@@ -499,7 +623,12 @@ static int module_init(void)
 	if (err)
 		goto out;
 
+	/* Lets the control plane detect a module without lane support. */
+	info("mediasoup_bridge: lanes supported (max %d per context)\n",
+	     MS_MAX_LANES);
+
 	tmr_start(&telemetry_tmr, MS_TELEMETRY_MS, telemetry_handler, NULL);
+	tmr_start(&vad_tmr, MS_VAD_MS, vad_handler, NULL);
 
 	info("mediasoup_bridge: loaded, bind=%J, even RTP ports %u-%u "
 	     "(%zu slots)\n", &ms_bind_addr, ms_port_pool.first,
@@ -520,6 +649,9 @@ static int module_close(void)
 	size_t active;
 
 	tmr_cancel(&telemetry_tmr);
+	tmr_cancel(&vad_tmr);
+	vad_contextv = mem_deref(vad_contextv);
+	vad_capacity = 0;
 	ms_commands_unregister();
 	active = ms_audio_active_devices();
 	ms_audio_unregister();

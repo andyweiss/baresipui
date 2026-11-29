@@ -11,15 +11,13 @@ See details here: [Readme Docker](https://github.com/andyweiss/baresipui/new/mai
 
 ### Talktome Bridge
 
-The Talktome Bridge is a SIP-to-Talktome gateway that enables bidirectional SIP calls to be connected directly to the [Talktome](https://github.com/thepoison606/talktome) intercom. 
+The Talktome Bridge is a SIP-to-Talktome gateway that enables bidirectional SIP calls to be connected directly to the [Talktome](https://github.com/thepoison606/talktome) intercom.
 
-See details to the Bridge [here](https://github.com/andyweiss/baresipui/blob/main/docs/mediasoup-bridge.md)
+Each exposed SIP account appears in Talktome Admin as a bridge device with channel 1 and 2. Which Talktome user or feed uses which channel, its talk mode (audio level, always on, external), talk targets, levels and test tone are set in Talktome Admin, like for the official Bridge client. Two users on Ch 1 and Ch 2 split a stereo SIP call into two conferences. baresipui keeps only the external trigger (GPI → talk) and tally (GPO) mapping and the local mix.
 
-![Talktomebridge](https://github.com/andyweiss/baresipui/blob/main/screenshots/Talktome_Bridge3.jpg)
+**[Talktome Bridge user guide](docs/talktome-bridge-guide.md)** — setup, talk modes, GPIO triggers, tally and constraints. Technical reference: [docs/mediasoup-bridge.md](docs/mediasoup-bridge.md).
 
-With the mapping settings, individual accounts can be assigned to specific conferences.
-
-![Talktome mapping](https://github.com/andyweiss/baresipui/blob/main/screenshots/Talktomemapping2.jpg)
+![Talktome Bridge](screenshots/talktome-bridge-account.png)
 
 
 ### Contacts

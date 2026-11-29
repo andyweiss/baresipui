@@ -3,10 +3,10 @@ import { isIP } from 'node:net';
 import type {
   BaresipEvent,
   TalktomeAccountMapping,
+  TalktomeBridgeDevice,
   TalktomeBridgeGlobalPhase,
   TalktomeBridgeGlobalStatus,
-  TalktomeBridgeServerFeedPort,
-  TalktomeBridgeServerUserPort,
+  TalktomeBridgeServerPort,
   TalktomeBridgeStatus,
 } from '~/types';
 import { dtmfToGpio, gpioToDtmf } from '~/types';
@@ -17,7 +17,6 @@ import {
 import { registerBaresipEventObserver } from '../baresip-parser';
 import {
   getTalktomeBridgeConfigManager,
-  isFeedMapping,
   normalizeAccountUri,
   type TalktomeBridgeConfigManager,
 } from '../talktome-bridge-config';
@@ -28,8 +27,15 @@ import {
   TalktomeBridgeOrchestrator,
   type TalktomeTallyUpdate,
 } from './orchestrator';
-import type { BridgeRuntimeConfig, JsonObject } from './types';
-import { buildVirtualBridgeInventory } from './virtual-inventory';
+import type { BridgePort, JsonObject } from './types';
+import {
+  buildBridgeInventory,
+  channelSelection,
+  inputDeviceId,
+  LEGACY_VIRTUAL_DEVICE_IDS,
+  outputDeviceId,
+  parseDeviceId,
+} from './virtual-inventory';
 import { withTalktomeAccountLifecycleLock } from './account-lifecycle-lock';
 import { resolveBridgeClientVersion } from './version';
 
@@ -57,7 +63,6 @@ export interface TalktomeBridgeRuntimeOptions {
   configPath: string;
   bridgeName?: string;
   authMode?: string;
-  autoProvisionEndpoints?: boolean;
   commandTimeoutMs?: number;
   testedVersion?: string;
   /** Fallback when health/announce omit appVersion. */
@@ -67,8 +72,8 @@ export interface TalktomeBridgeRuntimeOptions {
 export interface TalktomeBridgePublicServerConfig {
   bridgeId: string;
   revision: string;
-  userPorts: TalktomeBridgeServerUserPort[];
-  feedPorts: TalktomeBridgeServerFeedPort[];
+  ports: TalktomeBridgeServerPort[];
+  devices: TalktomeBridgeDevice[];
 }
 
 /**
@@ -83,7 +88,6 @@ export class TalktomeBridgeRuntime {
   private readonly serverVersionOverride?: string;
   private orchestrator?: TalktomeBridgeOrchestrator;
   private client?: TalktomeBridgeHttpClient;
-  private remoteConfig?: BridgeRuntimeConfig;
   private lifecycle: Promise<void> = Promise.resolve();
   private unregisterEventObserver?: () => void;
   private unregisterConnectionListener?: () => void;
@@ -92,6 +96,7 @@ export class TalktomeBridgeRuntime {
   private started = false;
   private stopped = false;
   private serverVersion?: string;
+  private legacyWarning = '';
   private serverNewerThanTested = false;
   private loggedNewerServerWarning = false;
   /** True after one health probe for this connection (avoids announce-interval spam). */
@@ -163,7 +168,6 @@ export class TalktomeBridgeRuntime {
       const orchestrator = this.orchestrator;
       this.orchestrator = undefined;
       this.client = undefined;
-      this.remoteConfig = undefined;
       await orchestrator?.stop();
     });
   }
@@ -186,79 +190,42 @@ export class TalktomeBridgeRuntime {
       if (!mapping) stateManager.removeTalktomeBridgeStatus(uri);
       throw new Error('Talktome bridge runtime is not connected');
     }
-    await orchestrator.refreshAccount(uri);
-    if (
-      !mapping &&
-      orchestrator.getStatus(uri)?.phase !== 'stopping'
-    ) {
-      stateManager.removeTalktomeBridgeStatus(uri);
-    }
+    // The inventory changes with the exposed accounts: announce it again.
+    await orchestrator.refreshAccounts();
+    if (!mapping) stateManager.removeTalktomeBridgeStatus(uri);
+    else if (!mapping.enabled) this.seedAccountStatus(uri, mapping);
 
     if (mapping?.enabled) {
       for (const call of stateManager.getCalls()) {
-        if (
-          call.localUri.toLowerCase().trim() === uri &&
-          call.state === 'Established'
-        ) {
+        if (call.localUri.toLowerCase().trim() === uri && call.state === 'Established') {
           await orchestrator.callEstablished(uri, call.callId);
         }
       }
     }
-    await this.refreshServerConfig();
   }
 
   async refreshServerConfig(): Promise<TalktomeBridgePublicServerConfig | undefined> {
-    if (!this.client) return this.getPublicServerConfig();
-    try {
-      this.remoteConfig = await this.client.getConfig(this.options.bridgeId);
-      this.setGlobalStatus(
-        this.orchestrator ? 'connected' : 'starting',
-        true,
-      );
-    } catch (error) {
-      this.setGlobalStatus('degraded', false, errorMessage(error));
-      this.reportError(error);
-    }
     return this.getPublicServerConfig();
   }
 
+  /**
+   * The ports talktome assigned to this bridge, resolved to the SIP account
+   * whose device each uses, for the read-only overview in baresipui.
+   */
   getPublicServerConfig(): TalktomeBridgePublicServerConfig | undefined {
-    if (!this.remoteConfig) return undefined;
+    const config = this.orchestrator?.getConfig();
+    if (!config) return undefined;
+    const accounts = this.configManager.getEnabledAccounts();
+    const byKey = new Map(accounts.map(([uri, mapping]) => [mapping.key, uri]));
+    const devices: TalktomeBridgeDevice[] = accounts.flatMap(([uri, mapping]) => [
+      { id: inputDeviceId(mapping.key), name: `${mapping.label} (SIP → Talktome)`, direction: 'input' as const, accountUri: uri },
+      { id: outputDeviceId(mapping.key), name: `${mapping.label} (Talktome → SIP)`, direction: 'output' as const, accountUri: uri },
+    ]);
     return {
-      bridgeId: this.remoteConfig.bridgeId,
-      revision: this.remoteConfig.revision,
-      userPorts: this.remoteConfig.ports
-        .filter((port) => port.kind === 'user')
-        .map((port) => ({
-          id: port.id,
-          kind: 'user',
-          userId: port.userId,
-          label: port.label,
-          enabled: port.enabled,
-          trigger: {
-            mode: port.trigger.mode,
-            target: port.trigger.target
-              ? { ...port.trigger.target }
-              : null,
-            ...(Array.isArray(port.trigger.targets)
-              ? { targets: port.trigger.targets.map((target) => ({ ...target })) }
-              : {}),
-            thresholdDb: port.trigger.thresholdDb,
-          },
-          triggerTargets: port.triggerTargets.map((target) => ({
-            ...target,
-          })),
-        })),
-      feedPorts: this.remoteConfig.ports
-        .filter((port) => port.kind === 'feed')
-        .map((port) => ({
-          id: port.id,
-          kind: 'feed',
-          feedId: port.feedId,
-          label: port.label,
-          enabled: port.enabled,
-          input: { ...port.input },
-        })),
+      bridgeId: config.bridgeId,
+      revision: config.revision,
+      ports: config.ports.map((port) => publicPort(port, byKey)),
+      devices,
     };
   }
 
@@ -293,40 +260,40 @@ export class TalktomeBridgeRuntime {
       });
       const clientVersion = resolveBridgeClientVersion(process.env, readTextFile);
       const orchestrator = new TalktomeBridgeOrchestrator({
-        enabled: true,
         bridgeId: this.options.bridgeId,
         api: client,
         module,
-        mappings: this.configManager,
-        autoProvisionEndpoints: this.options.autoProvisionEndpoints !== false,
-        announcement: {
+        accounts: this.configManager,
+        buildAnnouncement: () => ({
           bridgeId: this.options.bridgeId,
           name: this.options.bridgeName || 'baresipui',
           platform: `baresipui-${process.platform}`,
           ...(clientVersion ? { clientVersion } : {}),
-          inventory: buildVirtualBridgeInventory(this.options.mediaAnnounceIp),
-        },
+          inventory: buildBridgeInventory(
+            this.options.mediaAnnounceIp,
+            this.configManager.getEnabledAccounts(),
+          ),
+        }),
         callbacks: {
           onStatus: (status) => this.handleOrchestratorStatus(status),
           onTally: (update) => this.handleTally(update),
           onAnnouncement: (announcement) => {
-            this.remoteConfig = announcement.config;
             const announcedId =
-              typeof announcement.bridge?.id === 'string'
-                ? announcement.bridge.id.trim()
-                : '';
+              typeof announcement.bridge?.id === 'string' ? announcement.bridge.id.trim() : '';
             if (announcedId) {
               void persistAnnouncedBridgeId({
                 configPath: this.options.configPath,
                 bridgeId: announcedId,
               }).catch((error) => this.reportError(error));
             }
-            // Periodic announce keep-alives should not re-hit /health when the
-            // server still omits appVersion (talktome v1.1.3). Only refresh when
-            // announce itself carries a version; startup probes once below.
             if (announcement.appVersion) {
               void this.refreshServerVersion(client, announcement.appVersion);
             }
+          },
+          onConfig: (config) => this.warnLegacyDevices(config.ports),
+          onServerReachable: (reachable, error) => {
+            if (!this.orchestrator) return;
+            this.setGlobalStatus(reachable ? 'connected' : 'degraded', reachable, error);
           },
           onError: (error, accountUri) => this.reportError(error, accountUri),
         },
@@ -334,12 +301,9 @@ export class TalktomeBridgeRuntime {
 
       const announcement = await orchestrator.initialize();
       this.client = client;
-      this.remoteConfig =
-        announcement?.config ??
-        this.remoteConfig ??
-        (await client.getConfig(this.options.bridgeId));
       this.orchestrator = orchestrator;
-      await this.refreshServerVersion(client, announcement?.appVersion);
+      this.warnLegacyDevices(orchestrator.getConfig()?.ports ?? []);
+      await this.refreshServerVersion(client, announcement.appVersion);
 
       for (const call of stateManager.getCalls()) {
         if (call.state === 'Established') {
@@ -354,7 +318,6 @@ export class TalktomeBridgeRuntime {
       this.setGlobalStatus('connected', true);
     } catch (error) {
       this.client = undefined;
-      this.remoteConfig = undefined;
       if (this.options.connection.isConnected()) {
         this.setGlobalStatus('failed', false, errorMessage(error));
       } else {
@@ -377,7 +340,6 @@ export class TalktomeBridgeRuntime {
     const orchestrator = this.orchestrator;
     this.orchestrator = undefined;
     this.client = undefined;
-    this.remoteConfig = undefined;
     await orchestrator?.stop();
   }
 
@@ -485,61 +447,54 @@ export class TalktomeBridgeRuntime {
     if (
       (eventType === 'CALL_DTMF_START' || eventType === 'CALL_DTMF') &&
       rawAccountUri &&
-      event.param
+      event.param &&
+      event.id
     ) {
-      const uri = normalizeAccountUri(rawAccountUri);
-      const mapping = this.configManager.getAccount(uri);
+      // GPIO rules of the account decide which talktome port a GPI keys.
       const gpio = dtmfToGpio(event.param.trim());
-      if (
-        mapping?.enabled &&
-        !isFeedMapping(mapping) &&
-        mapping.ptt.mode === 'external' &&
-        gpio?.gpioIndex === mapping.ptt.gpi &&
-        event.id
-      ) {
-        await orchestrator.setExternalPtt(
-          uri,
-          event.id,
-          gpio.state,
-        );
+      if (gpio) {
+        await orchestrator.gpioInput(rawAccountUri, event.id, gpio.gpioIndex, gpio.state);
       }
       return;
     }
 
     const telemetry = parseModuleTelemetry(event);
     if (!telemetry) return;
-    const accountUri = this.accountUriForKey(telemetry.payload.key);
-    if (!accountUri) return;
+    const key = stringValue(telemetry.payload.key);
+    const lane = stringValue(telemetry.payload.lane);
+    if (!key) return;
     switch (telemetry.name) {
       case 'MS_TX_ACTIVE': {
         const dbfs = Number(telemetry.payload.dbfs);
-        if (Number.isFinite(dbfs)) {
-          await orchestrator.updateVadLevel(accountUri, dbfs);
-        }
+        if (lane && Number.isFinite(dbfs)) await orchestrator.updateTxLevel(key, lane, dbfs);
         break;
       }
+      case 'MS_TX_VAD':
+        if (lane && typeof telemetry.payload.active === 'boolean') {
+          await orchestrator.updateVad(key, lane, telemetry.payload.active);
+        }
+        break;
       case 'MS_RX_LEVEL': {
-        const producerId = stringValue(telemetry.payload.producerId);
-        if (producerId && typeof telemetry.payload.active === 'boolean') {
+        const sourceId = stringValue(telemetry.payload.producerId);
+        if (lane && sourceId && typeof telemetry.payload.active === 'boolean') {
           await orchestrator.setReceiveActivity(
-            accountUri,
-            producerId,
+            key,
+            lane,
+            sourceId,
             telemetry.payload.active,
+            Number(telemetry.payload.dbfs),
           );
         }
         break;
       }
       case 'MS_RX_ACTIVE':
-        if (typeof telemetry.payload.active === 'boolean') {
-          await orchestrator.setAggregateReceiveActivity(
-            accountUri,
-            telemetry.payload.active,
-          );
+        if (lane && typeof telemetry.payload.active === 'boolean') {
+          await orchestrator.setLaneReceiveActivity(key, lane, telemetry.payload.active);
         }
         break;
       case 'MS_CTX_ERROR':
         await orchestrator.reportModuleError(
-          accountUri,
+          key,
           stringValue(telemetry.payload.reason) || 'unknown module error',
         );
         break;
@@ -548,22 +503,34 @@ export class TalktomeBridgeRuntime {
     }
   }
 
+  /** Ports still on the single virtual device of older baresipui releases. */
+  private warnLegacyDevices(ports: BridgePort[]): void {
+    const legacy = ports.filter((port) =>
+      LEGACY_VIRTUAL_DEVICE_IDS.has(port.input?.deviceId ?? '') ||
+      (port.kind === 'user' && LEGACY_VIRTUAL_DEVICE_IDS.has(port.output?.deviceId ?? '')));
+    const signature = legacy.map((port) => port.id).sort().join(',');
+    if (!signature || signature === this.legacyWarning) return;
+    this.legacyWarning = signature;
+    stateManager.addLog(
+      'warn',
+      'talktome-bridge',
+      `talktome ports ${signature} still use the old "Baresip SIP" device; ` +
+        'select the SIP account device and channel in talktome Admin → Users/Feeds → Bridge',
+    );
+  }
+
   private async handleTally(update: TalktomeTallyUpdate): Promise<void> {
     stateManager.updateGpioOut(update.accountUri, update.gpo, update.active);
-    const activeCalls = stateManager.getCalls().filter(
-      (call) =>
-        call.localUri.toLowerCase().trim() ===
-          update.accountUri.toLowerCase().trim() &&
-        call.state !== 'Closing',
-    );
-    if (!activeCalls.length || !this.options.connection.isConnected()) return;
+    if (!update.callIds.length || !this.options.connection.isConnected()) return;
 
+    // The bridge's own call ids, not the shared call list: two legs of a
+    // call routed back into this baresip share one SIP Call-ID there.
     const digit = gpioToDtmf(update.gpo, update.active);
-    for (const call of activeCalls) {
+    for (const callId of update.callIds) {
       try {
         await this.options.connection.executeCommandSequence(
           [
-            { command: 'callfind', params: call.callId },
+            { command: 'callfind', params: callId },
             { command: digit },
           ],
           { timeoutMs: this.commandTimeoutMs },
@@ -572,17 +539,6 @@ export class TalktomeBridgeRuntime {
         this.reportError(error, update.accountUri);
       }
     }
-  }
-
-  private accountUriForKey(value: unknown): string | undefined {
-    const key = stringValue(value);
-    if (!key) return undefined;
-    for (const [accountUri, mapping] of Object.entries(
-      this.configManager.getConfig().accounts,
-    )) {
-      if (mapping.key === key) return accountUri;
-    }
-    return undefined;
   }
 
   private seedAccountStatus(
@@ -594,6 +550,7 @@ export class TalktomeBridgeRuntime {
       key: mapping.key,
       phase: mapping.enabled ? 'idle' : 'disabled',
       activeCallIds: [],
+      ports: [],
       consumerCount: 0,
       pttLive: false,
       pttLocked: false,
@@ -627,6 +584,7 @@ export class TalktomeBridgeRuntime {
     const status: TalktomeBridgeGlobalStatus = {
       enabled: true,
       phase,
+      bridgeId: this.options.bridgeId,
       baresipConnected: this.options.connection.isConnected(),
       serverReachable,
       testedVersion: this.testedVersion,
@@ -737,6 +695,54 @@ function validateCommandTimeout(value: number | undefined): number {
     throw new Error('Talktome command timeout must be between 100 and 120000 ms');
   }
   return timeout;
+}
+
+function publicPort(port: BridgePort, accountsByKey: Map<string, string>): TalktomeBridgeServerPort {
+  const inputDevice = parseDeviceId(port.input?.deviceId);
+  const outputDevice = port.kind === 'user' ? parseDeviceId(port.output?.deviceId) : undefined;
+  const key = inputDevice?.key ?? outputDevice?.key;
+  const accountUri = key ? accountsByKey.get(key) ?? null : null;
+  const issues: string[] = [];
+  if (LEGACY_VIRTUAL_DEVICE_IDS.has(port.input?.deviceId ?? '') ||
+      (port.kind === 'user' && LEGACY_VIRTUAL_DEVICE_IDS.has(port.output?.deviceId ?? ''))) {
+    issues.push('Uses the old "Baresip SIP" device: select a SIP account device in talktome Admin');
+  } else if (key && !accountUri) {
+    issues.push('Uses a SIP account that is not exposed to talktome');
+  }
+  if (inputDevice && outputDevice && inputDevice.key !== outputDevice.key) {
+    issues.push('Input and output must use the same SIP account');
+  }
+  for (const [label, selection] of [['Input', port.input], ['Output', port.kind === 'user' ? port.output : null]] as const) {
+    try {
+      if (parseDeviceId(selection?.deviceId)) channelSelection(selection);
+    } catch (error) {
+      issues.push(`${label}: ${errorMessage(error)}`);
+    }
+  }
+  return {
+    id: port.id,
+    kind: port.kind,
+    userId: port.kind === 'user' ? port.userId : null,
+    feedId: port.kind === 'feed' ? port.feedId : null,
+    label: port.label,
+    enabled: port.enabled,
+    input: port.input ? { ...port.input } : null,
+    output: port.kind === 'user' && port.output ? { ...port.output } : null,
+    accountUri,
+    trigger: port.kind === 'user'
+      ? {
+          mode: port.trigger.mode,
+          targets: Array.isArray(port.trigger.targets)
+            ? port.trigger.targets.map(({ type, id }) => ({ type, id }))
+            : port.trigger.target ? [{ ...port.trigger.target }] : [],
+          thresholdDb: port.trigger.thresholdDb,
+        }
+      : null,
+    triggerTargets: port.kind === 'user' ? port.triggerTargets.map((target) => ({ ...target })) : [],
+    ...(port.audioLevels ? { audioLevels: JSON.parse(JSON.stringify(port.audioLevels)) } : {}),
+    testToneHz: Number(port.testToneHz) || 0,
+    issues,
+  };
 }
 
 function parseModuleTelemetry(

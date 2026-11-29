@@ -244,6 +244,32 @@ static void source_destructor(void *arg)
 }
 
 
+/*
+ * Places decoded stereo audio on the lane's output channels.  A mono output
+ * (left == right) gets the downmix on that channel and silence on the other,
+ * so two lanes of one account share the stereo return path without mixing
+ * into each other.
+ */
+static void source_route_channels(const struct ms_source *src,
+				  int16_t *sampv, size_t sampc)
+{
+	const size_t frames = sampc / MS_CHANNELS;
+	size_t i;
+
+	if (src->out_left == 1 && src->out_right == 2)
+		return;
+
+	for (i = 0; i < frames; ++i) {
+		int16_t *frame = &sampv[i * MS_CHANNELS];
+		const int16_t mono = (int16_t)(((int32_t)frame[0] +
+						frame[1]) / 2);
+
+		frame[0] = src->out_left == 1 ? mono : 0;
+		frame[1] = src->out_left == 2 ? mono : 0;
+	}
+}
+
+
 static void source_put_pcm(struct ms_source *src, size_t sampc)
 {
 	if (!src || !src->mix_source || !sampc)
@@ -253,6 +279,7 @@ static void source_put_pcm(struct ms_source *src, size_t sampc)
 	 * incoming meters. */
 	src->level_dbfs = ms_level_dbfs(src->decode_buf, sampc);
 	ms_apply_gain(src->decode_buf, sampc, src->gain_permille);
+	source_route_channels(src, src->decode_buf, sampc);
 	(void)aumix_source_put(src->mix_source, src->decode_buf, sampc);
 }
 
@@ -459,13 +486,16 @@ struct ms_source *ms_source_find(struct ms_context *ctx,
 }
 
 
-int ms_source_reserve(struct ms_context *ctx, const char *producer_id,
-		      struct ms_source **srcp, bool *created)
+int ms_source_reserve(struct ms_context *ctx, const char *lane_id,
+		      const char *producer_id, struct ms_source **srcp,
+		      bool *created)
 {
 	struct ms_source *src;
+	struct ms_lane *lane;
 	int err;
 
 	if (!ctx || !srcp ||
+	    !ms_valid_identifier(lane_id, MS_LANE_SIZE) ||
 	    !ms_valid_identifier(producer_id, MS_PRODUCER_SIZE))
 		return EINVAL;
 
@@ -475,8 +505,23 @@ int ms_source_reserve(struct ms_context *ctx, const char *producer_id,
 		return ESHUTDOWN;
 	}
 
+	lane = ms_lane_find(ctx, lane_id);
+	if (!lane || lane->closing) {
+		mtx_unlock(ctx->mutex);
+		return ENOENT;
+	}
+	if (!lane->out_left) {
+		/* A port without an output device plays nothing. */
+		mtx_unlock(ctx->mutex);
+		return EINVAL;
+	}
+
 	src = ms_source_find(ctx, producer_id);
 	if (src) {
+		if (str_cmp(src->lane_id, lane_id)) {
+			mtx_unlock(ctx->mutex);
+			return EEXIST;
+		}
 		*srcp = mem_ref(src);
 		if (created)
 			*created = false;
@@ -495,6 +540,9 @@ int ms_source_reserve(struct ms_context *ctx, const char *producer_id,
 	src->level_dbfs = MS_DBFS_FLOOR;
 	src->gain_permille = MS_GAIN_UNITY;
 	str_ncpy(src->producer_id, producer_id, sizeof(src->producer_id));
+	str_ncpy(src->lane_id, lane_id, sizeof(src->lane_id));
+	src->out_left = lane->out_left;
+	src->out_right = lane->out_right;
 
 	err = ms_rtp_socket_alloc(&src->rtp, &src->pool_index,
 				  &src->local_port, source_rtp_handler, src);
@@ -514,6 +562,35 @@ int ms_source_reserve(struct ms_context *ctx, const char *producer_id,
 	mtx_unlock(ctx->mutex);
 
 	return 0;
+}
+
+
+size_t ms_sources_remove_lane(struct ms_context *ctx, const char *lane_id)
+{
+	struct list removed = LIST_INIT;
+	struct le *le;
+	size_t count;
+
+	if (!ctx || !lane_id)
+		return 0;
+
+	mtx_lock(ctx->mutex);
+	le = ctx->sources.head;
+	while (le) {
+		struct ms_source *src = le->data;
+
+		le = le->next;
+		if (str_cmp(src->lane_id, lane_id))
+			continue;
+		list_unlink(&src->le);
+		list_append(&removed, &src->le, src);
+	}
+	mtx_unlock(ctx->mutex);
+
+	count = list_count(&removed);
+	/* Destructors release decoders and receive ports outside the lock. */
+	list_flush(&removed);
+	return count;
 }
 
 

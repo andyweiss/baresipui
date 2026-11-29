@@ -7,7 +7,6 @@ import type {
   BridgeCommandResultRequest,
   BridgeConsumer,
   BridgeControlEvent,
-  BridgeFeedEndpointUpdate,
   BridgeHealthResponse,
   BridgeHeartbeatRequest,
   BridgeOkResponse,
@@ -19,9 +18,9 @@ import type {
   BridgeRuntimeConfig,
   BridgeSessionEndpoint,
   BridgeSessionResponse,
+  BridgeStatusRequest,
   BridgeTalkStateRequest,
   BridgeTalkStateResponse,
-  BridgeUserEndpointUpdate,
   JsonObject,
 } from './types';
 import { extractTalktomeAppVersion } from './version';
@@ -101,10 +100,13 @@ export class TalktomeBridgeHttpClient implements BridgeApi {
   private readonly requestTimeoutMs: number;
   private readonly fetchImplementation: typeof globalThis.fetch;
   private readonly adoptAnnouncedBridgeToken: boolean;
+  /** The configured credential; announce falls back to it when a bridge token stops working. */
+  private configuredToken: string;
 
   constructor(options: TalktomeBridgeHttpClientOptions) {
     this.baseUrl = normalizeTalktomeBaseUrl(options.baseUrl);
     this.token = requireToken(options.token);
+    this.configuredToken = this.token;
     this.authMode = options.authMode ?? 'bearer';
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
     if (
@@ -123,15 +125,21 @@ export class TalktomeBridgeHttpClient implements BridgeApi {
 
   setToken(token: string): void {
     this.token = requireToken(token);
+    this.configuredToken = this.token;
   }
 
   async announce(request: BridgeAnnounceRequest): Promise<BridgeAnnounceResponse> {
-    const response = await this.requestJson(
-      'POST',
-      '/api/v1/bridge/announce',
-      request,
-      parseAnnounceResponse,
-    );
+    let response: BridgeAnnounceResponse;
+    try {
+      response = await this.requestJson('POST', '/api/v1/bridge/announce', request, parseAnnounceResponse);
+    } catch (error) {
+      // An adopted bridge token dies when the bridge is removed in Admin;
+      // the configured key can still register it again.
+      const status = error instanceof BridgeHttpError ? error.status : undefined;
+      if ((status !== 401 && status !== 403) || this.token === this.configuredToken) throw error;
+      this.token = this.configuredToken;
+      response = await this.requestJson('POST', '/api/v1/bridge/announce', request, parseAnnounceResponse);
+    }
     if (this.adoptAnnouncedBridgeToken && response.bridgeToken) {
       this.token = response.bridgeToken;
     }
@@ -157,33 +165,31 @@ export class TalktomeBridgeHttpClient implements BridgeApi {
     return this.requestJson('GET', '/api/v1/health', undefined, parseHealth);
   }
 
-  putUserEndpoint(
-    bridgeId: string,
-    userId: number,
-    update: BridgeUserEndpointUpdate,
-  ): Promise<BridgeRuntimeConfig> {
+  /**
+   * Port states and meters for talktome Admin. talktome also treats it as
+   * bridge presence (the registry goes stale after 15 s without it) and
+   * answers 410 once the bridge must announce again.
+   */
+  postStatus(bridgeId: string, request: BridgeStatusRequest): Promise<BridgeOkResponse> {
     return this.requestJson(
-      'PUT',
-      `/api/v1/bridge/${segment(bridgeId)}/ports/user/${positiveId(userId, 'userId')}`,
-      update,
-      parseRuntimeConfig,
+      'POST',
+      `/api/v1/bridge/${segment(bridgeId)}/status`,
+      request,
+      parseOk,
     );
   }
 
-  putFeedEndpoint(
-    bridgeId: string,
-    feedId: number,
-    update: BridgeFeedEndpointUpdate,
-  ): Promise<BridgeRuntimeConfig> {
+  /** Explicit shutdown: talktome closes the bridge's sessions at once. */
+  disconnect(bridgeId: string): Promise<BridgeOkResponse> {
     return this.requestJson(
-      'PUT',
-      `/api/v1/bridge/${segment(bridgeId)}/ports/feed/${positiveId(feedId, 'feedId')}`,
-      update,
-      parseRuntimeConfig,
+      'POST',
+      `/api/v1/bridge/${segment(bridgeId)}/disconnect`,
+      {},
+      parseOk,
     );
   }
 
-  createSession(
+  async createSession(
     bridgeId: string,
     endpoint: BridgeSessionEndpoint,
   ): Promise<BridgeSessionResponse> {
@@ -479,18 +485,11 @@ function requiredId(value: string, label: string): string {
   return value.trim();
 }
 
-function positiveId(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw new Error(`${label} must be a positive integer`);
-  }
-  return value;
-}
-
 function sessionEndpointBody(endpoint: BridgeSessionEndpoint): BridgeSessionEndpoint {
-  if ('userId' in endpoint) {
-    return { userId: positiveId(endpoint.userId, 'userId') };
+  if (typeof endpoint?.portId !== 'string' || !/^(user|feed)-[1-9][0-9]*$/.test(endpoint.portId)) {
+    throw new Error('portId must be a talktome port id such as user-12');
   }
-  return { feedId: positiveId(endpoint.feedId, 'feedId') };
+  return { portId: endpoint.portId };
 }
 
 function requireToken(value: string): string {
@@ -679,8 +678,23 @@ function parseActiveProducer(value: unknown): BridgeActiveProducer {
 function parsePollEvents(value: unknown): BridgePollEventsResponse {
   const object = expectRecord(value, 'poll events response');
   return {
-    events: expectArray(object.events, 'events').map(parseControlEvent),
+    events: expectArray(object.events, 'events')
+      .map(tryParseControlEvent)
+      .filter((event): event is BridgeControlEvent => Boolean(event)),
   };
+}
+
+/**
+ * Like parseControlEvent, but an event this bridge does not know yields
+ * undefined: talktome adds event types over time, and one unknown event
+ * must not break the SSE stream or a whole poll batch.
+ */
+export function tryParseControlEvent(value: unknown): BridgeControlEvent | undefined {
+  const name = isRecord(value) ? value.event : undefined;
+  if (typeof name === 'string' && !CONTROL_EVENTS.has(name as BridgeControlEvent['event'])) {
+    return undefined;
+  }
+  return parseControlEvent(value);
 }
 
 export function parseControlEvent(value: unknown): BridgeControlEvent {

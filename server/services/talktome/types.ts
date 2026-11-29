@@ -2,7 +2,6 @@ import type {
   TalktomeAccountMapping,
   TalktomePttMode,
   TalktomeTarget,
-  TalktomeTargetType,
 } from '../talktome-bridge-config';
 
 export type JsonPrimitive = string | number | boolean | null;
@@ -64,7 +63,7 @@ export interface BridgeTriggerConfig {
   mode: TalktomePttMode;
   /** Legacy first entry of `targets`. */
   target: TalktomeTarget | null;
-  /** Talk group (talktome v1.5.22+); older servers send only `target`. */
+  /** Talk group; older servers send only `target`. */
   targets?: TalktomeTarget[];
   thresholdDb: number;
 }
@@ -86,6 +85,8 @@ export interface BridgeUserPort {
   triggerTargets: BridgeTriggerTarget[];
   /** Port gain and mute set in talktome Admin (v1.5.13+). */
   audioLevels?: BridgePortAudioLevels;
+  /** Admin test tone replacing the input: 0, 400 or 1000 Hz. */
+  testToneHz?: number;
   updatedAt: string | null;
 }
 
@@ -93,6 +94,8 @@ export interface BridgePortAudioLevel {
   /** -40 to +40 dB. */
   gainDb: number;
   muted: boolean;
+  /** Input noise suppression of the official client; not applied here. */
+  noiseSuppression?: boolean;
 }
 
 export interface BridgePortAudioLevels {
@@ -112,6 +115,7 @@ export interface BridgeFeedPort {
   input: BridgePortDeviceSelection;
   output: null;
   audioLevels?: BridgePortAudioLevels;
+  testToneHz?: number;
   updatedAt: string | null;
 }
 
@@ -138,34 +142,6 @@ export interface BridgeHealthResponse {
   appVersion?: string;
 }
 
-/**
- * The endpoint API expects flattened database-facing fields, not the nested
- * shape returned by GET /config.
- */
-export interface BridgeUserEndpointUpdate {
-  inputDevice?: string;
-  inputLeftChannel?: number | null;
-  inputRightChannel?: number | null;
-  outputDevice?: string;
-  outputLeftChannel?: number | null;
-  outputRightChannel?: number | null;
-  triggerMode: TalktomePttMode;
-  /**
-   * Whole talk group. Always sent: without it talktome stores only the
-   * legacy single target and drops the rest of a group.
-   */
-  triggerTargets: TalktomeTarget[];
-  triggerTargetType?: TalktomeTargetType | '';
-  triggerTargetId?: number | null;
-  triggerThresholdDb?: number;
-}
-
-export interface BridgeFeedEndpointUpdate {
-  inputDevice?: string;
-  inputLeftChannel?: number | null;
-  inputRightChannel?: number | null;
-}
-
 export interface BridgeSessionResponse {
   sessionId: string;
   port: BridgePort;
@@ -174,9 +150,27 @@ export interface BridgeSessionResponse {
   targetAudioStates?: JsonValue[];
 }
 
-export type BridgeSessionEndpoint =
-  | { userId: number }
-  | { feedId: number };
+/** talktome port id (`user-12`, `feed-3`) of this bridge. */
+export interface BridgeSessionEndpoint {
+  portId: string;
+}
+
+export interface BridgePortMeter {
+  rmsDb: number;
+  peakDb: number;
+}
+
+/** One port's state for talktome Admin, keyed `user:12` / `feed:3`. */
+export interface BridgePortReport {
+  state: string;
+  error?: string;
+  input?: BridgePortMeter;
+  output?: BridgePortMeter;
+}
+
+export interface BridgeStatusRequest {
+  ports: Record<string, BridgePortReport>;
+}
 
 export interface BridgePlainSendTransport {
   id: string;
@@ -314,6 +308,8 @@ export interface BridgeTalkCommandPayload {
   targetType?: 'conference' | 'user' | 'reply';
   targetId?: number;
   inputKey?: string;
+  /** On release: the press was a tap and talktome asks to latch it. */
+  tapToLock?: boolean;
 }
 
 export type BridgeTargetAudioAction = 'volume-up' | 'volume-down' | 'mute-toggle';
@@ -389,8 +385,9 @@ export interface BridgePanelReport {
 }
 
 export interface BridgeMediaDiagnostics {
-  input?: JsonValue;
-  outputs?: JsonValue;
+  input?: BridgePortMeter & { capturedFrames?: number };
+  outputs?: Array<BridgePortMeter & { streamId?: string; decodedFrames?: number }>;
+  errors?: string[];
   module?: JsonValue;
 }
 
@@ -416,16 +413,9 @@ export interface BridgeApi {
   announce(request: BridgeAnnounceRequest): Promise<BridgeAnnounceResponse>;
   getHealth?(): Promise<BridgeHealthResponse>;
   getConfig(bridgeId: string): Promise<BridgeRuntimeConfig>;
-  putUserEndpoint(
-    bridgeId: string,
-    userId: number,
-    update: BridgeUserEndpointUpdate,
-  ): Promise<BridgeRuntimeConfig>;
-  putFeedEndpoint(
-    bridgeId: string,
-    feedId: number,
-    update: BridgeFeedEndpointUpdate,
-  ): Promise<BridgeRuntimeConfig>;
+  /** Port states and meters for talktome Admin; also keeps the bridge fresh. */
+  postStatus(bridgeId: string, request: BridgeStatusRequest): Promise<BridgeOkResponse>;
+  disconnect?(bridgeId: string): Promise<BridgeOkResponse>;
   createSession(
     bridgeId: string,
     endpoint: BridgeSessionEndpoint,
@@ -464,5 +454,5 @@ export interface BridgeApi {
 
 export interface AccountMappingProvider {
   getAccount(accountUri: string): TalktomeAccountMapping | undefined;
-  getEnabledAccounts?(): Array<[string, TalktomeAccountMapping]>;
+  getEnabledAccounts(): Array<[string, TalktomeAccountMapping]>;
 }

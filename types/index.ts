@@ -14,7 +14,10 @@ export interface Account {
 }
 
 export type TalktomeTargetType = 'conference' | 'user';
-/** `always-on` keeps the producer live while the session is up (talktome v1.5.22+). */
+/**
+ * Talk trigger of a talktome bridge user port, set in talktome Admin.
+ * `always-on` keeps the producer live while the session is up.
+ */
 export type TalktomePttMode = 'audio-level' | 'always-on' | 'external';
 export type TalktomeEndpointKind = 'user' | 'feed';
 
@@ -23,86 +26,85 @@ export interface TalktomeTarget {
   id: number;
 }
 
-export interface TalktomePttConfig {
-  mode: TalktomePttMode;
-  thresholdDb: number;
-  holdMs: number;
-  /** Inbound GPIO selected as the external PTT source (1-6). */
-  gpi: number;
-}
-
-/** Local sanity bound for a talk group; talktome itself sets no limit. */
-export const TALKTOME_MAX_TALK_GROUP = 64;
-
 export function sameTalktomeTarget(a: TalktomeTarget, b: TalktomeTarget): boolean {
   return a.type === b.type && a.id === b.id;
 }
 
-/** Talk group of a mapping: `targets` when set, else the single `target`. */
-export function talktomeTalkGroup(mapping: {
-  target: TalktomeTarget | null;
-  targets?: TalktomeTarget[];
-}): TalktomeTarget[] {
-  if (mapping.targets?.length) return mapping.targets.map((target) => ({ ...target }));
-  return mapping.target ? [{ ...mapping.target }] : [];
+/** Local sanity bound for an explicit GPIO talk group. */
+export const TALKTOME_MAX_TALK_GROUP = 64;
+export const TALKTOME_GPIO_COUNT = 6;
+
+/**
+ * What an inbound GPIO (sent by the SIP device as DTMF) does:
+ * - `ptt`: talk while held.
+ * - `latch`: each press toggles talk on/off.
+ * - `ptt-tap-lock`: held = talk while held; a short tap (< 400 ms)
+ *   toggles a latch, like talktome's Tap to lock.
+ */
+export type TalktomeGpioAction = 'ptt' | 'latch' | 'ptt-tap-lock';
+
+/**
+ * Where a GPIO talks to: `reply` answers the last caller, `targets` names
+ * users and conferences explicitly.
+ */
+export type TalktomeGpioTalkTo =
+  | { kind: 'reply' }
+  | { kind: 'targets'; targets: TalktomeTarget[] };
+
+export interface TalktomeGpioInputRule {
+  /** Inbound GPIO index 1-6. */
+  gpi: number;
+  /** talktome port id, e.g. `user-12`. */
+  port: string;
+  action: TalktomeGpioAction;
+  talkTo: TalktomeGpioTalkTo;
 }
 
-export interface TalktomeTallyConfig {
-  activeGpo?: number;
-  liveGpo?: number;
+/** Tally: the GPO is on while someone talks to the port. */
+export interface TalktomeGpioOutputRule {
+  /** Outbound GPIO index 1-6. */
+  gpo: number;
+  /** talktome user port id, e.g. `user-12`. */
+  port: string;
 }
 
-interface TalktomeAccountMappingBase {
+export interface TalktomeGpioConfig {
+  inputs: TalktomeGpioInputRule[];
+  outputs: TalktomeGpioOutputRule[];
+}
+
+/**
+ * A SIP account exposed to talktome as a two-channel bridge device. Which
+ * talktome user or feed uses which channel, its talk mode, targets and
+ * levels are configured in talktome Admin; baresipui keeps only what
+ * talktome cannot know: the GPIO mapping and the local mix.
+ */
+export interface TalktomeAccountMapping {
   enabled: boolean;
+  /** Module context key and device id stem; stable and command-safe. */
   key: string;
-  ptt: TalktomePttConfig;
-  tally: TalktomeTallyConfig;
+  /** Device name shown in talktome Admin. */
+  label: string;
   mixLocalCallers: boolean;
+  /** Opus bitrate per channel toward talktome. */
   bitrateBps: number;
+  gpio: TalktomeGpioConfig;
   previousAudioSource: string;
   previousAudioPlayer: string;
 }
 
-export interface TalktomeUserAccountMapping extends TalktomeAccountMappingBase {
-  endpointKind: 'user';
-  talktomeUserId: number;
-  talktomeFeedId?: never;
-  /** Primary talk target; always the first entry of `targets`. */
-  target: TalktomeTarget;
-  /**
-   * Talk group: every target the bridge talks to at once. Omitted for a
-   * single target, which keeps configs from before talk groups unchanged.
-   */
-  targets?: TalktomeTarget[];
-}
-
-export interface TalktomeFeedAccountMapping extends TalktomeAccountMappingBase {
-  endpointKind: 'feed';
-  talktomeUserId?: never;
-  talktomeFeedId: number;
-  target: null;
-}
-
-export type TalktomeAccountMapping =
-  | TalktomeUserAccountMapping
-  | TalktomeFeedAccountMapping;
-
 export interface TalktomeBridgeConfig {
+  version: 2;
   accounts: Record<string, TalktomeAccountMapping>;
 }
 
 export interface TalktomeAccountMappingInput {
   enabled?: boolean;
   key?: string;
-  endpointKind?: TalktomeEndpointKind;
-  talktomeUserId?: number;
-  talktomeFeedId?: number;
-  target?: TalktomeTarget | null;
-  targets?: TalktomeTarget[];
-  ptt?: Partial<TalktomePttConfig>;
-  tally?: TalktomeTallyConfig;
+  label?: string;
   mixLocalCallers?: boolean;
   bitrateBps?: number;
+  gpio?: Partial<TalktomeGpioConfig>;
   previousAudioSource?: string;
   previousAudioPlayer?: string;
 }
@@ -116,13 +118,36 @@ export type TalktomeBridgePhase =
   | 'stopping'
   | 'failed';
 
+/** Runtime state of one talktome port served by a SIP account. */
+export interface TalktomeBridgePortStatus {
+  portId: string;
+  kind: TalktomeEndpointKind;
+  label: string;
+  phase: TalktomeBridgePhase;
+  /** Selected channels, e.g. [1, 1] for channel 1, [1, 2] for the pair. */
+  input: [number, number] | null;
+  output: [number, number] | null;
+  mode?: TalktomePttMode;
+  targets: TalktomeTarget[];
+  sessionId?: string;
+  consumerCount: number;
+  pttLive: boolean;
+  pttLocked: boolean;
+  receiving: boolean;
+  /** Last caller as talktome reported it; what Reply talks to. */
+  replyTarget?: TalktomeTarget;
+  inputLevelDb?: number;
+  eventTransport: 'sse' | 'poll' | 'disconnected';
+  lastError?: string;
+}
+
 export interface TalktomeBridgeStatus {
   accountUri: string;
   key: string;
   phase: TalktomeBridgePhase;
   activeCallIds: string[];
-  sessionId?: string;
-  producerId?: string;
+  ports: TalktomeBridgePortStatus[];
+  /** Summary over all ports, for compact dashboards. */
   consumerCount: number;
   pttLive: boolean;
   pttLocked: boolean;
@@ -145,6 +170,7 @@ export interface TalktomeBridgeGlobalStatus {
   phase: TalktomeBridgeGlobalPhase;
   baresipConnected: boolean;
   serverReachable: boolean;
+  bridgeId?: string;
   /** Highest talktome release this bridge build/runtime was tested against. */
   testedVersion?: string;
   /** talktome server version reported by health/announce when available. */
@@ -155,35 +181,39 @@ export interface TalktomeBridgeGlobalStatus {
   updatedAt: number;
 }
 
-export interface TalktomeBridgeServerUserPort {
+/** A talktome port assigned to this bridge, as talktome Admin set it. */
+export interface TalktomeBridgeServerPort {
   id: string;
-  kind: 'user';
-  userId: number;
+  kind: TalktomeEndpointKind;
+  userId: number | null;
+  feedId: number | null;
   label: string;
   enabled: boolean;
+  input: { deviceId: string; leftChannel: number; rightChannel: number } | null;
+  output: { deviceId: string; leftChannel: number; rightChannel: number } | null;
+  /** SIP account whose device the port uses, if any. */
+  accountUri: string | null;
   trigger: {
     mode: TalktomePttMode;
-    /** Legacy first entry of `targets`. */
-    target: TalktomeTarget | null;
-    /** Talk group (talktome v1.5.22+). */
-    targets?: TalktomeTarget[];
+    targets: TalktomeTarget[];
     thresholdDb: number;
-  };
-  /** Catalog of every user and conference the bridge may talk to. */
+  } | null;
+  /** Catalog of every user and conference the port may talk to. */
   triggerTargets: Array<TalktomeTarget & { name: string }>;
+  audioLevels?: {
+    input?: { gainDb: number; muted: boolean };
+    output?: { gainDb: number; muted: boolean };
+  };
+  testToneHz: number;
+  /** Problems that keep the port from working on this bridge. */
+  issues: string[];
 }
 
-export interface TalktomeBridgeServerFeedPort {
+export interface TalktomeBridgeDevice {
   id: string;
-  kind: 'feed';
-  feedId: number;
-  label: string;
-  enabled: boolean;
-  input: {
-    deviceId: string;
-    leftChannel: number;
-    rightChannel: number;
-  };
+  name: string;
+  direction: 'input' | 'output';
+  accountUri: string;
 }
 
 export interface TalktomeBridgeConfigResponse {
@@ -194,8 +224,8 @@ export interface TalktomeBridgeConfigResponse {
   server: {
     bridgeId: string;
     revision: string;
-    userPorts: TalktomeBridgeServerUserPort[];
-    feedPorts: TalktomeBridgeServerFeedPort[];
+    ports: TalktomeBridgeServerPort[];
+    devices: TalktomeBridgeDevice[];
   } | null;
 }
 

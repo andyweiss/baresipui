@@ -4,31 +4,29 @@ import type {
   TalktomeAccountMapping,
   TalktomeAccountMappingInput,
   TalktomeBridgeConfig,
-  TalktomeEndpointKind,
-  TalktomePttConfig,
-  TalktomeTallyConfig,
+  TalktomeGpioConfig,
+  TalktomeGpioInputRule,
+  TalktomeGpioOutputRule,
+  TalktomeGpioTalkTo,
   TalktomeTarget,
 } from '~/types';
-import { TALKTOME_MAX_TALK_GROUP, sameTalktomeTarget } from '~/types';
+import { TALKTOME_GPIO_COUNT, TALKTOME_MAX_TALK_GROUP, sameTalktomeTarget } from '~/types';
 
 export type {
   TalktomeAccountMapping,
   TalktomeAccountMappingInput,
   TalktomeBridgeConfig,
-  TalktomeEndpointKind,
-  TalktomePttConfig,
+  TalktomeGpioConfig,
+  TalktomeGpioInputRule,
+  TalktomeGpioOutputRule,
+  TalktomeGpioTalkTo,
   TalktomePttMode,
-  TalktomeTallyConfig,
   TalktomeTarget,
   TalktomeTargetType,
 } from '~/types';
 
 export const TALKTOME_ACCOUNT_DEFAULTS = Object.freeze({
   enabled: false,
-  pttMode: 'audio-level' as const,
-  thresholdDb: -45,
-  holdMs: 300,
-  gpi: 1,
   mixLocalCallers: true,
   bitrateBps: 64_000,
   previousAudioSource: '',
@@ -37,7 +35,10 @@ export const TALKTOME_ACCOUNT_DEFAULTS = Object.freeze({
 
 const DEFAULT_CONFIG_PATH = '/config/talktome-bridge.json';
 const MAX_DEVICE_VALUE_LENGTH = 512;
-const MAX_CONTEXT_KEY_LENGTH = 120;
+const MAX_CONTEXT_KEY_LENGTH = 48;
+const MAX_LABEL_LENGTH = 80;
+const PORT_ID = /^(user|feed)-[1-9][0-9]{0,9}$/;
+const CONTEXT_KEY = /^[A-Za-z0-9_.-]+$/;
 
 export class TalktomeConfigValidationError extends Error {
   readonly issues: readonly string[];
@@ -48,7 +49,6 @@ export class TalktomeConfigValidationError extends Error {
     this.issues = issues;
   }
 }
-
 /**
  * Canonicalizes the account keys used by baresip's state and accounts file.
  * Display-name wrappers are accepted, while URI headers and non-SIP schemes
@@ -110,20 +110,39 @@ export function normalizeAccountUri(value: string): string {
   }`;
 }
 
+export function emptyTalktomeBridgeConfig(): TalktomeBridgeConfig {
+  return { version: 2, accounts: {} };
+}
+
+/**
+ * Validates a stored config. A version 1 file (per-account talktome user,
+ * target and PTT mode chosen in baresipui) is converted: the talktome-side
+ * settings now live in talktome Admin, while the GPIO PTT input and the
+ * tally outputs carry over as GPIO rules for the same talktome port.
+ */
 export function validateTalktomeBridgeConfig(value: unknown): TalktomeBridgeConfig {
   const issues: string[] = [];
   if (!isRecord(value)) {
     throw new TalktomeConfigValidationError(['root must be an object']);
   }
-  rejectUnknownKeys(value, ['accounts'], 'root', issues);
+  const legacy = value.version === undefined;
+  if (!legacy && value.version !== 2) {
+    throw new TalktomeConfigValidationError(['version must be 2']);
+  }
+  rejectUnknownKeys(value, legacy ? ['accounts'] : ['version', 'accounts'], 'root', issues);
   if (!isRecord(value.accounts)) {
     throw new TalktomeConfigValidationError([...issues, 'accounts must be an object']);
   }
 
   const accounts: Record<string, TalktomeAccountMapping> = {};
   const contextKeys = new Map<string, string>();
-  const userIds = new Map<number, string>();
-  const feedIds = new Map<number, string>();
+  // Saved keys win; generated defaults step around them and each other, so
+  // sip:100@a and sip:100@b get "100" and "100-2".
+  const usedKeys = new Set(
+    Object.values(value.accounts)
+      .map((mapping) => (isRecord(mapping) ? mapping.key : undefined))
+      .filter((key): key is string => typeof key === 'string' && key !== ''),
+  );
   for (const [rawUri, rawMapping] of Object.entries(value.accounts)) {
     let accountUri: string;
     try {
@@ -137,40 +156,22 @@ export function validateTalktomeBridgeConfig(value: unknown): TalktomeBridgeConf
       continue;
     }
 
-    const mapping = normalizeMapping(rawMapping, `accounts.${rawUri}`, issues);
+    const location = `accounts.${rawUri}`;
+    const mapping = legacy || isLegacyMapping(rawMapping)
+      ? migrateLegacyMapping(rawMapping, accountUri, location, issues, usedKeys)
+      : normalizeMapping(rawMapping, accountUri, location, issues, usedKeys);
     if (!mapping) continue;
     const keyOwner = contextKeys.get(mapping.key);
     if (keyOwner) {
-      issues.push(
-        `accounts.${rawUri}.key duplicates context key ${mapping.key} used by ${keyOwner}`,
-      );
+      issues.push(`${location}.key duplicates context key ${mapping.key} used by ${keyOwner}`);
     } else {
       contextKeys.set(mapping.key, accountUri);
-    }
-    if (isFeedMapping(mapping)) {
-      const feedOwner = feedIds.get(mapping.talktomeFeedId);
-      if (feedOwner) {
-        issues.push(
-          `accounts.${rawUri}.talktomeFeedId duplicates ${mapping.talktomeFeedId} used by ${feedOwner}`,
-        );
-      } else {
-        feedIds.set(mapping.talktomeFeedId, accountUri);
-      }
-    } else {
-      const userOwner = userIds.get(mapping.talktomeUserId);
-      if (userOwner) {
-        issues.push(
-          `accounts.${rawUri}.talktomeUserId duplicates ${mapping.talktomeUserId} used by ${userOwner}`,
-        );
-      } else {
-        userIds.set(mapping.talktomeUserId, accountUri);
-      }
     }
     accounts[accountUri] = mapping;
   }
 
   if (issues.length) throw new TalktomeConfigValidationError(issues);
-  return { accounts };
+  return { version: 2, accounts };
 }
 
 /**
@@ -179,7 +180,7 @@ export function validateTalktomeBridgeConfig(value: unknown): TalktomeBridgeConf
  * without validation and persistence.
  */
 export class TalktomeBridgeConfigManager {
-  private config: TalktomeBridgeConfig = { accounts: {} };
+  private config: TalktomeBridgeConfig = emptyTalktomeBridgeConfig();
   private loaded = false;
   private operation: Promise<void> = Promise.resolve();
 
@@ -197,10 +198,13 @@ export class TalktomeBridgeConfigManager {
       if (this.loaded) return cloneConfig(this.config);
       try {
         const contents = await fs.readFile(this.configPath, 'utf8');
-        this.config = validateTalktomeBridgeConfig(JSON.parse(contents) as unknown);
+        const parsed = JSON.parse(contents) as unknown;
+        this.config = validateTalktomeBridgeConfig(parsed);
+        // Persist a converted version 1 file so it is migrated only once.
+        if (isRecord(parsed) && parsed.version !== 2) await this.writeAtomic(this.config);
       } catch (error) {
         if (isNodeError(error, 'ENOENT')) {
-          this.config = { accounts: {} };
+          this.config = emptyTalktomeBridgeConfig();
           await this.writeAtomic(this.config);
         } else if (error instanceof SyntaxError) {
           throw new TalktomeConfigValidationError([
@@ -435,20 +439,32 @@ export function getTalktomeBridgeConfigManager(
   return singleton;
 }
 
-export function isFeedMapping(
-  mapping: TalktomeAccountMapping,
-): mapping is TalktomeAccountMapping & {
-  endpointKind: 'feed';
-  talktomeFeedId: number;
-  target: null;
-} {
-  return mapping.endpointKind === 'feed';
+
+function isLegacyMapping(value: unknown): boolean {
+  return isRecord(value) && ('endpointKind' in value || 'talktomeUserId' in value ||
+    'talktomeFeedId' in value || 'ptt' in value || 'tally' in value || 'target' in value);
+}
+
+function defaultLabel(accountUri: string): string {
+  return accountUri.slice(4, accountUri.indexOf('@')).slice(0, MAX_LABEL_LENGTH) || 'SIP';
+}
+
+/** Key generated from the SIP user, unique among `used`, which it joins. */
+function defaultKey(accountUri: string, used: Set<string>): string {
+  const user = accountUri.slice(4, accountUri.indexOf('@')).replace(/[^A-Za-z0-9_.-]/g, '-');
+  const base = (user || 'sip').slice(0, MAX_CONTEXT_KEY_LENGTH - 4);
+  let key = base;
+  for (let suffix = 2; used.has(key); suffix += 1) key = `${base}-${suffix}`;
+  used.add(key);
+  return key;
 }
 
 function normalizeMapping(
   value: unknown,
+  accountUri: string,
   location: string,
   issues: string[],
+  usedKeys: Set<string> = new Set(),
 ): TalktomeAccountMapping | undefined {
   if (!isRecord(value)) {
     issues.push(`${location} must be an object`);
@@ -456,333 +472,307 @@ function normalizeMapping(
   }
   rejectUnknownKeys(
     value,
-    [
-      'enabled',
-      'key',
-      'endpointKind',
-      'talktomeUserId',
-      'talktomeFeedId',
-      'target',
-      'targets',
-      'ptt',
-      'tally',
-      'mixLocalCallers',
-      'bitrateBps',
-      'previousAudioSource',
-      'previousAudioPlayer',
-    ],
+    ['enabled', 'key', 'label', 'mixLocalCallers', 'bitrateBps', 'gpio',
+      'previousAudioSource', 'previousAudioPlayer'],
     location,
     issues,
   );
+  return buildMapping(value, accountUri, location, issues, usedKeys);
+}
 
-  const endpointKind = normalizeEndpointKind(
-    value.endpointKind,
-    `${location}.endpointKind`,
-    issues,
-  );
-  const userId = positiveInteger(value.talktomeUserId);
-  const feedId = positiveInteger(value.talktomeFeedId);
-  if (endpointKind === 'user' && !userId) {
-    issues.push(`${location}.talktomeUserId must be a positive integer`);
-  }
-  if (endpointKind === 'feed' && !feedId) {
-    issues.push(`${location}.talktomeFeedId must be a positive integer`);
-  }
-  if (endpointKind === 'user' && value.talktomeFeedId !== undefined) {
-    issues.push(`${location}.talktomeFeedId is only supported for feed endpoints`);
-  }
-  if (endpointKind === 'feed' && value.talktomeUserId !== undefined) {
-    issues.push(`${location}.talktomeUserId is only supported for user endpoints`);
-  }
+function buildMapping(
+  value: Record<string, unknown>,
+  accountUri: string,
+  location: string,
+  issues: string[],
+  usedKeys: Set<string> = new Set(),
+): TalktomeAccountMapping | undefined {
+  const before = issues.length;
+  const enabled = value.enabled ?? TALKTOME_ACCOUNT_DEFAULTS.enabled;
+  if (typeof enabled !== 'boolean') issues.push(`${location}.enabled must be a boolean`);
 
-  const defaultKey =
-    endpointKind === 'feed'
-      ? feedId
-        ? `feed-${feedId}`
-        : ''
-      : userId
-        ? String(userId)
-        : '';
-  let key = value.key === undefined ? defaultKey : '';
-  if (value.key !== undefined) {
-    if (typeof value.key === 'string') key = value.key.trim();
-    else issues.push(`${location}.key must be a string`);
-  }
+  const key = value.key === undefined || value.key === '' ? defaultKey(accountUri, usedKeys) : value.key;
   if (
-    !key ||
+    typeof key !== 'string' ||
     key.length > MAX_CONTEXT_KEY_LENGTH ||
-    !/^[A-Za-z0-9_.:@-]+$/.test(key)
+    !CONTEXT_KEY.test(key)
   ) {
     issues.push(
-      `${location}.key must be 1-${MAX_CONTEXT_KEY_LENGTH} command-safe characters`,
+      `${location}.key must be 1-${MAX_CONTEXT_KEY_LENGTH} letters, digits, dot, dash or underscore`,
     );
   }
 
-  let target: TalktomeTarget | null | undefined;
-  let targets: TalktomeTarget[] | undefined;
-  if (endpointKind === 'feed') {
-    target = normalizeFeedTarget(value.target, `${location}.target`, issues);
-    if (value.targets !== undefined) {
-      issues.push(`${location}.targets is only supported for user endpoints`);
-    }
-  } else {
-    // A talk group may stand alone; its first entry is the primary target.
-    targets = value.targets === undefined
-      ? undefined
-      : normalizeTargets(value.targets, `${location}.targets`, issues);
-    target = value.target === undefined && targets?.length
-      ? { ...targets[0] }
-      : normalizeTarget(value.target, `${location}.target`, issues);
-    if (target && targets?.length && !sameTalktomeTarget(target, targets[0])) {
-      issues.push(`${location}.target must be the first entry of targets`);
-    }
-  }
-  const ptt = normalizePtt(value.ptt, `${location}.ptt`, issues);
-  const tally = normalizeTally(value.tally, `${location}.tally`, issues);
-  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
-    issues.push(`${location}.enabled must be a boolean`);
-  }
-  if (
-    value.mixLocalCallers !== undefined &&
-    typeof value.mixLocalCallers !== 'boolean'
-  ) {
-    issues.push(`${location}.mixLocalCallers must be a boolean`);
-  }
-  const bitrateBps =
-    value.bitrateBps === undefined
-      ? TALKTOME_ACCOUNT_DEFAULTS.bitrateBps
-      : finiteInteger(value.bitrateBps);
-  if (bitrateBps === undefined || bitrateBps < 6_000 || bitrateBps > 510_000) {
-    issues.push(`${location}.bitrateBps must be an integer between 6000 and 510000`);
+  const rawLabel = value.label === undefined || value.label === '' ? defaultLabel(accountUri) : value.label;
+  const label = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+  if (!label || label.length > MAX_LABEL_LENGTH || /[\r\n\0]/.test(label)) {
+    issues.push(`${location}.label must be 1-${MAX_LABEL_LENGTH} characters`);
   }
 
-  let previousAudioSource = '';
-  let previousAudioPlayer = '';
+  const mixLocalCallers = value.mixLocalCallers ?? TALKTOME_ACCOUNT_DEFAULTS.mixLocalCallers;
+  if (typeof mixLocalCallers !== 'boolean') {
+    issues.push(`${location}.mixLocalCallers must be a boolean`);
+  }
+  const bitrateBps = value.bitrateBps ?? TALKTOME_ACCOUNT_DEFAULTS.bitrateBps;
+  if (
+    typeof bitrateBps !== 'number' ||
+    !Number.isSafeInteger(bitrateBps) ||
+    bitrateBps < 6_000 ||
+    bitrateBps > 510_000
+  ) {
+    issues.push(`${location}.bitrateBps must be an integer from 6000 to 510000`);
+  }
+
+  const gpio = normalizeGpio(value.gpio, `${location}.gpio`, issues);
+
+  let previousAudioSource: string = TALKTOME_ACCOUNT_DEFAULTS.previousAudioSource;
+  let previousAudioPlayer: string = TALKTOME_ACCOUNT_DEFAULTS.previousAudioPlayer;
   try {
     previousAudioSource = validateDeviceValue(
-      value.previousAudioSource ?? TALKTOME_ACCOUNT_DEFAULTS.previousAudioSource,
+      value.previousAudioSource ?? '',
       `${location}.previousAudioSource`,
     );
     previousAudioPlayer = validateDeviceValue(
-      value.previousAudioPlayer ?? TALKTOME_ACCOUNT_DEFAULTS.previousAudioPlayer,
+      value.previousAudioPlayer ?? '',
       `${location}.previousAudioPlayer`,
     );
   } catch (error) {
     issues.push(errorMessage(error));
   }
 
-  if (
-    endpointKind === undefined ||
-    (endpointKind === 'user' && userId === undefined) ||
-    (endpointKind === 'feed' && feedId === undefined) ||
-    !key ||
-    target === undefined ||
-    !ptt ||
-    !tally ||
-    bitrateBps === undefined
-  ) {
-    return undefined;
-  }
-
+  if (issues.length !== before) return undefined;
   return {
-    enabled:
-      value.enabled === undefined
-        ? TALKTOME_ACCOUNT_DEFAULTS.enabled
-        : typeof value.enabled === 'boolean'
-          ? value.enabled
-          : TALKTOME_ACCOUNT_DEFAULTS.enabled,
-    key,
-    endpointKind,
-    ...(endpointKind === 'feed'
-      ? { talktomeFeedId: feedId as number, target: null }
-      : {
-          talktomeUserId: userId as number,
-          target: target as TalktomeTarget,
-          // A single target is stored the old way, so existing configs stay byte-identical.
-          ...(targets && targets.length > 1 ? { targets } : {}),
-        }),
-    ptt,
-    tally,
-    mixLocalCallers:
-      value.mixLocalCallers === undefined
-        ? TALKTOME_ACCOUNT_DEFAULTS.mixLocalCallers
-        : typeof value.mixLocalCallers === 'boolean'
-          ? value.mixLocalCallers
-          : TALKTOME_ACCOUNT_DEFAULTS.mixLocalCallers,
-    bitrateBps,
+    enabled: enabled as boolean,
+    key: key as string,
+    label,
+    mixLocalCallers: mixLocalCallers as boolean,
+    bitrateBps: bitrateBps as number,
+    gpio,
     previousAudioSource,
     previousAudioPlayer,
   };
+}
+
+function normalizeGpio(value: unknown, location: string, issues: string[]): TalktomeGpioConfig {
+  if (value === undefined || value === null) return { inputs: [], outputs: [] };
+  if (!isRecord(value)) {
+    issues.push(`${location} must be an object`);
+    return { inputs: [], outputs: [] };
+  }
+  rejectUnknownKeys(value, ['inputs', 'outputs'], location, issues);
+  const inputs: TalktomeGpioInputRule[] = [];
+  const outputs: TalktomeGpioOutputRule[] = [];
+
+  const rawInputs = value.inputs ?? [];
+  if (!Array.isArray(rawInputs)) issues.push(`${location}.inputs must be an array`);
+  else {
+    rawInputs.forEach((raw, index) => {
+      const rule = normalizeInputRule(raw, `${location}.inputs[${index}]`, issues);
+      if (!rule) return;
+      if (inputs.some((existing) => existing.gpi === rule.gpi)) {
+        issues.push(`${location}.inputs[${index}].gpi ${rule.gpi} is already mapped`);
+        return;
+      }
+      inputs.push(rule);
+    });
+  }
+
+  const rawOutputs = value.outputs ?? [];
+  if (!Array.isArray(rawOutputs)) issues.push(`${location}.outputs must be an array`);
+  else {
+    rawOutputs.forEach((raw, index) => {
+      const at = `${location}.outputs[${index}]`;
+      if (!isRecord(raw)) {
+        issues.push(`${at} must be an object`);
+        return;
+      }
+      rejectUnknownKeys(raw, ['gpo', 'port', 'signal'], at, issues);
+      const gpo = gpioIndex(raw.gpo);
+      if (gpo === undefined) issues.push(`${at}.gpo must be an integer from 1 to ${TALKTOME_GPIO_COUNT}`);
+      if (typeof raw.port !== 'string' || !PORT_ID.test(raw.port)) {
+        issues.push(`${at}.port must be a talktome port id such as user-12`);
+      }
+      if (gpo === undefined || typeof raw.port !== 'string' || !PORT_ID.test(raw.port)) return;
+      // Earlier builds also had a "port talks" signal; that tally is gone.
+      if (raw.signal === 'live') return;
+      if (raw.signal !== undefined && raw.signal !== 'active') {
+        issues.push(`${at}.signal is not supported`);
+        return;
+      }
+      if (outputs.some((existing) => existing.gpo === gpo)) {
+        issues.push(`${at}.gpo ${gpo} is already mapped`);
+        return;
+      }
+      outputs.push({ gpo, port: raw.port });
+    });
+  }
+  return { inputs, outputs };
+}
+
+function normalizeInputRule(
+  raw: unknown,
+  at: string,
+  issues: string[],
+): TalktomeGpioInputRule | undefined {
+  if (!isRecord(raw)) {
+    issues.push(`${at} must be an object`);
+    return undefined;
+  }
+  rejectUnknownKeys(raw, ['gpi', 'port', 'action', 'talkTo'], at, issues);
+  const before = issues.length;
+  const gpi = gpioIndex(raw.gpi);
+  if (gpi === undefined) issues.push(`${at}.gpi must be an integer from 1 to ${TALKTOME_GPIO_COUNT}`);
+  if (typeof raw.port !== 'string' || !PORT_ID.test(raw.port)) {
+    issues.push(`${at}.port must be a talktome port id such as user-12`);
+  } else if (!raw.port.startsWith('user-')) {
+    issues.push(`${at}.port must be a user port; feeds have no talk trigger`);
+  }
+  const action = raw.action ?? 'ptt';
+  if (action !== 'ptt' && action !== 'latch' && action !== 'ptt-tap-lock') {
+    issues.push(`${at}.action must be ptt, latch or ptt-tap-lock`);
+  }
+  const talkTo = normalizeTalkTo(raw.talkTo, `${at}.talkTo`, issues);
+  if (issues.length !== before || gpi === undefined || !talkTo) return undefined;
+  return {
+    gpi,
+    port: raw.port as string,
+    action: action as TalktomeGpioInputRule['action'],
+    talkTo,
+  };
+}
+
+function normalizeTalkTo(
+  value: unknown,
+  at: string,
+  issues: string[],
+): TalktomeGpioTalkTo | undefined {
+  if (!isRecord(value)) {
+    issues.push(`${at} must name targets or reply`);
+    return undefined;
+  }
+  if (value.kind === 'reply') {
+    rejectUnknownKeys(value, ['kind'], at, issues);
+    return { kind: value.kind };
+  }
+  if (value.kind !== 'targets') {
+    issues.push(`${at}.kind must be reply or targets`);
+    return undefined;
+  }
+  rejectUnknownKeys(value, ['kind', 'targets'], at, issues);
+  const targets = normalizeTargets(value.targets, `${at}.targets`, issues);
+  if (!targets) return undefined;
+  if (!targets.length) {
+    issues.push(`${at}.targets must name at least one user or conference`);
+    return undefined;
+  }
+  return { kind: 'targets', targets };
+}
+
+function normalizeTargets(
+  value: unknown,
+  at: string,
+  issues: string[],
+): TalktomeTarget[] | undefined {
+  if (!Array.isArray(value)) {
+    issues.push(`${at} must be an array`);
+    return undefined;
+  }
+  if (value.length > TALKTOME_MAX_TALK_GROUP) {
+    issues.push(`${at} may hold at most ${TALKTOME_MAX_TALK_GROUP} targets`);
+    return undefined;
+  }
+  const targets: TalktomeTarget[] = [];
+  for (const [index, raw] of value.entries()) {
+    const target = normalizeTarget(raw);
+    if (!target) {
+      issues.push(`${at}[${index}] must be { type: user|conference, id: positive integer }`);
+      return undefined;
+    }
+    if (!targets.some((existing) => sameTalktomeTarget(existing, target))) targets.push(target);
+  }
+  return targets;
+}
+
+function normalizeTarget(value: unknown): TalktomeTarget | undefined {
+  if (!isRecord(value)) return undefined;
+  const id = value.id;
+  if (
+    (value.type !== 'user' && value.type !== 'conference') ||
+    typeof id !== 'number' ||
+    !Number.isSafeInteger(id) ||
+    id < 1
+  ) {
+    return undefined;
+  }
+  return { type: value.type, id };
+}
+
+/**
+ * Version 1 stored the talktome endpoint, target and PTT mode per account.
+ * Only the bridge-local parts survive; talktome Admin now owns the rest.
+ */
+function migrateLegacyMapping(
+  value: unknown,
+  accountUri: string,
+  location: string,
+  issues: string[],
+  usedKeys: Set<string> = new Set(),
+): TalktomeAccountMapping | undefined {
+  if (!isRecord(value)) {
+    issues.push(`${location} must be an object`);
+    return undefined;
+  }
+  const userId = positiveInteger(value.talktomeUserId);
+  const feedId = positiveInteger(value.talktomeFeedId);
+  const port = userId ? `user-${userId}` : feedId ? `feed-${feedId}` : undefined;
+  const inputs: TalktomeGpioInputRule[] = [];
+  const outputs: TalktomeGpioOutputRule[] = [];
+  const ptt = isRecord(value.ptt) ? value.ptt : {};
+  const tally = isRecord(value.tally) ? value.tally : {};
+  if (port?.startsWith('user-') && ptt.mode === 'external') {
+    // A version 1 user mapping always had a target; without one, no rule.
+    const gpi = gpioIndex(ptt.gpi) ?? 1;
+    const group = Array.isArray(value.targets) && value.targets.length
+      ? value.targets
+      : value.target ? [value.target] : [];
+    const targets = group.map(normalizeTarget).filter((t): t is TalktomeTarget => Boolean(t));
+    if (targets.length) inputs.push({ gpi, port, action: 'ptt', talkTo: { kind: 'targets', targets } });
+  }
+  if (port?.startsWith('user-')) {
+    const activeGpo = gpioIndex(tally.activeGpo);
+    if (activeGpo !== undefined) outputs.push({ gpo: activeGpo, port });
+  }
+  const key = typeof value.key === 'string' && CONTEXT_KEY.test(value.key) &&
+    value.key.length <= MAX_CONTEXT_KEY_LENGTH ? value.key : undefined;
+  return buildMapping(
+    {
+      enabled: value.enabled,
+      ...(key ? { key } : {}),
+      mixLocalCallers: value.mixLocalCallers,
+      bitrateBps: value.bitrateBps,
+      gpio: { inputs, outputs },
+      previousAudioSource: value.previousAudioSource,
+      previousAudioPlayer: value.previousAudioPlayer,
+    },
+    accountUri,
+    location,
+    issues,
+    usedKeys,
+  );
 }
 
 function validateInputMapping(
   input: TalktomeAccountMappingInput,
   accountUri: string,
 ): TalktomeAccountMapping {
-  const endpointKind = input.endpointKind ?? 'user';
-  const raw: Record<string, unknown> = {
-    ...input,
-    endpointKind,
-    key:
-      input.key ??
-      (endpointKind === 'feed'
-        ? input.talktomeFeedId === undefined
-          ? undefined
-          : `feed-${input.talktomeFeedId}`
-        : input.talktomeUserId === undefined
-          ? undefined
-          : String(input.talktomeUserId)),
-    ptt: {
-      mode: input.ptt?.mode ?? TALKTOME_ACCOUNT_DEFAULTS.pttMode,
-      thresholdDb: input.ptt?.thresholdDb ?? TALKTOME_ACCOUNT_DEFAULTS.thresholdDb,
-      holdMs: input.ptt?.holdMs ?? TALKTOME_ACCOUNT_DEFAULTS.holdMs,
-      gpi: input.ptt?.gpi ?? TALKTOME_ACCOUNT_DEFAULTS.gpi,
-    },
-    tally: input.tally ?? {},
-  };
   const issues: string[] = [];
-  const mapping = normalizeMapping(raw, `accounts.${accountUri}`, issues);
+  const mapping = normalizeMapping(input, accountUri, 'mapping', issues);
   if (!mapping || issues.length) throw new TalktomeConfigValidationError(issues);
   return mapping;
 }
 
-function normalizeEndpointKind(
-  value: unknown,
-  location: string,
-  issues: string[],
-): TalktomeEndpointKind | undefined {
-  if (value === undefined) return 'user';
-  if (value === 'user' || value === 'feed') return value;
-  issues.push(`${location} must be user or feed`);
-  return undefined;
-}
-
-function normalizeTarget(
-  value: unknown,
-  location: string,
-  issues: string[],
-): TalktomeTarget | undefined {
-  if (!isRecord(value)) {
-    issues.push(`${location} must be an object`);
-    return undefined;
-  }
-  rejectUnknownKeys(value, ['type', 'id'], location, issues);
-  if (value.type !== 'conference' && value.type !== 'user') {
-    issues.push(`${location}.type must be conference or user`);
-  }
-  const id = positiveInteger(value.id);
-  if (!id) issues.push(`${location}.id must be a positive integer`);
-  return (value.type === 'conference' || value.type === 'user') && id
-    ? { type: value.type, id }
-    : undefined;
-}
-
-function normalizeTargets(
-  value: unknown,
-  location: string,
-  issues: string[],
-): TalktomeTarget[] | undefined {
-  if (!Array.isArray(value) || value.length === 0) {
-    issues.push(`${location} must be a non-empty array`);
-    return undefined;
-  }
-  if (value.length > TALKTOME_MAX_TALK_GROUP) {
-    issues.push(`${location} must have at most ${TALKTOME_MAX_TALK_GROUP} entries`);
-    return undefined;
-  }
-  const unique: TalktomeTarget[] = [];
-  value.forEach((entry, index) => {
-    const target = normalizeTarget(entry, `${location}[${index}]`, issues);
-    if (target && !unique.some((existing) => sameTalktomeTarget(existing, target))) {
-      unique.push(target);
-    }
-  });
-  // Invalid entries already added an issue; duplicates are dropped silently.
-  return unique.length ? unique : undefined;
-}
-
-function normalizeFeedTarget(
-  value: unknown,
-  location: string,
-  issues: string[],
-): null | undefined {
-  if (value === undefined || value === null) return null;
-  issues.push(`${location} must be null for feed endpoints`);
-  return undefined;
-}
-
-function normalizePtt(
-  value: unknown,
-  location: string,
-  issues: string[],
-): TalktomePttConfig | undefined {
-  if (value === undefined) value = {};
-  if (!isRecord(value)) {
-    issues.push(`${location} must be an object`);
-    return undefined;
-  }
-  rejectUnknownKeys(value, ['mode', 'thresholdDb', 'holdMs', 'gpi'], location, issues);
-  const mode = value.mode ?? TALKTOME_ACCOUNT_DEFAULTS.pttMode;
-  const thresholdDb =
-    value.thresholdDb === undefined
-      ? TALKTOME_ACCOUNT_DEFAULTS.thresholdDb
-      : typeof value.thresholdDb === 'number'
-        ? value.thresholdDb
-        : Number.NaN;
-  const holdMs = finiteInteger(
-    value.holdMs === undefined
-      ? TALKTOME_ACCOUNT_DEFAULTS.holdMs
-      : value.holdMs,
-  );
-  const gpi = optionalGpo(
-    value.gpi === undefined ? TALKTOME_ACCOUNT_DEFAULTS.gpi : value.gpi,
-  );
-  if (mode !== 'audio-level' && mode !== 'always-on' && mode !== 'external') {
-    issues.push(`${location}.mode must be audio-level, always-on or external`);
-  }
-  if (!Number.isFinite(thresholdDb) || thresholdDb < -120 || thresholdDb > -10) {
-    issues.push(`${location}.thresholdDb must be between -120 and -10`);
-  }
-  if (holdMs === undefined || holdMs < 0 || holdMs > 60_000) {
-    issues.push(`${location}.holdMs must be an integer between 0 and 60000`);
-  }
-  if (gpi === undefined) {
-    issues.push(`${location}.gpi must be an integer from 1 to 6`);
-  }
-  return (mode === 'audio-level' || mode === 'always-on' || mode === 'external') &&
-    Number.isFinite(thresholdDb) &&
-    holdMs !== undefined &&
-    gpi !== undefined
-    ? { mode, thresholdDb, holdMs, gpi }
-    : undefined;
-}
-
-function normalizeTally(
-  value: unknown,
-  location: string,
-  issues: string[],
-): TalktomeTallyConfig | undefined {
-  if (value === undefined) value = {};
-  if (!isRecord(value)) {
-    issues.push(`${location} must be an object`);
-    return undefined;
-  }
-  rejectUnknownKeys(value, ['activeGpo', 'liveGpo'], location, issues);
-  const activeGpo = optionalGpo(value.activeGpo);
-  const liveGpo = optionalGpo(value.liveGpo);
-  if (value.activeGpo !== undefined && activeGpo === undefined) {
-    issues.push(`${location}.activeGpo must be an integer from 1 to 6`);
-  }
-  if (value.liveGpo !== undefined && liveGpo === undefined) {
-    issues.push(`${location}.liveGpo must be an integer from 1 to 6`);
-  }
-  if (activeGpo !== undefined && activeGpo === liveGpo) {
-    issues.push(`${location} activeGpo and liveGpo must be different`);
-  }
-  return {
-    ...(activeGpo !== undefined ? { activeGpo } : {}),
-    ...(liveGpo !== undefined ? { liveGpo } : {}),
-  };
+function gpioIndex(value: unknown): number | undefined {
+  const number = finiteInteger(value);
+  return number !== undefined && number >= 1 && number <= TALKTOME_GPIO_COUNT ? number : undefined;
 }
 
 function validateDeviceValue(value: unknown, label: string): string {
@@ -803,12 +793,6 @@ function rejectUnknownKeys(
   for (const key of Object.keys(value)) {
     if (!allowedSet.has(key)) issues.push(`${location}.${key} is not supported`);
   }
-}
-
-function optionalGpo(value: unknown): number | undefined {
-  if (value === undefined || value === null) return undefined;
-  const number = finiteInteger(value);
-  return number !== undefined && number >= 1 && number <= 6 ? number : undefined;
 }
 
 function validSipHost(value: string): boolean {
@@ -849,19 +833,12 @@ function errorMessage(error: unknown): string {
 }
 
 function cloneMapping(mapping: TalktomeAccountMapping): TalktomeAccountMapping {
-  return {
-    ...mapping,
-    target: mapping.target ? { ...mapping.target } : null,
-    ...(mapping.endpointKind === 'user' && mapping.targets
-      ? { targets: mapping.targets.map((target) => ({ ...target })) }
-      : {}),
-    ptt: { ...mapping.ptt },
-    tally: { ...mapping.tally },
-  } as TalktomeAccountMapping;
+  return JSON.parse(JSON.stringify(mapping)) as TalktomeAccountMapping;
 }
 
 function cloneConfig(config: TalktomeBridgeConfig): TalktomeBridgeConfig {
   return {
+    version: 2,
     accounts: Object.fromEntries(
       Object.entries(config.accounts).map(([uri, mapping]) => [uri, cloneMapping(mapping)]),
     ),

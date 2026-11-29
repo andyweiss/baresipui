@@ -50,46 +50,6 @@ size_t ms_audio_active_devices(void)
 }
 
 
-static void record_error_locked(struct ms_context *ctx, const char *reason,
-				int err)
-{
-	str_ncpy(ctx->last_error, reason, sizeof(ctx->last_error));
-	ctx->last_errno = err;
-	++ctx->error_generation;
-}
-
-
-static int send_rtp_locked(struct ms_context *ctx, const uint8_t *payload,
-			   size_t payload_len)
-{
-	struct rtp_header hdr = {
-		.ver  = RTP_VERSION,
-		.m    = false,
-		.pt   = ctx->tx_pt,
-		.seq  = ++ctx->tx_seq,
-		.ts   = ctx->tx_timestamp,
-		.ssrc = ctx->tx_ssrc,
-	};
-	int err;
-
-	mbuf_reset(ctx->tx_mbuf);
-	err  = rtp_hdr_encode(ctx->tx_mbuf, &hdr);
-	err |= mbuf_write_mem(ctx->tx_mbuf, payload, payload_len);
-	if (err)
-		return err;
-
-	ctx->tx_mbuf->pos = 0;
-	err = udp_send(rtp_sock(ctx->tx_rtp), &ctx->tx_remote, ctx->tx_mbuf);
-	if (err)
-		return err;
-
-	++ctx->tx_packets;
-	ctx->tx_bytes += ctx->tx_mbuf->end;
-	ctx->tx_timestamp += MS_FRAME_SAMP_PER_CH;
-	return 0;
-}
-
-
 /* Scales in place, saturating instead of wrapping above unity. */
 void ms_apply_gain(int16_t *sampv, size_t sampc, uint32_t permille)
 {
@@ -107,86 +67,19 @@ void ms_apply_gain(int16_t *sampv, size_t sampc, uint32_t permille)
 }
 
 
+/* The silent sink receives the sum of every local caller each 20 ms. */
 static void tx_mix_handler(const int16_t *sampv, size_t sampc, void *arg)
 {
-	struct ms_context *ctx = arg;
-	int16_t silence[MS_FRAME_SAMPC] = {0};
-	int16_t scaled[MS_FRAME_SAMPC];
-	uint8_t packet[MS_OPUS_MAX_PACKET];
-	const int16_t *input = sampv;
-	int encoded;
-	int err;
-
-	if (!ctx || !sampv || sampc != MS_FRAME_SAMPC)
-		return;
-
-	mtx_lock(ctx->mutex);
-	if (ctx->closing) {
-		mtx_unlock(ctx->mutex);
-		return;
-	}
-
-	ctx->tx_level_dbfs = ms_level_dbfs(sampv, sampc);
-	ctx->tx_last_frame_ms = tmr_jiffies();
-
-	if (!ctx->tx_ready || !ctx->tx_rtp) {
-		mtx_unlock(ctx->mutex);
-		return;
-	}
-
-	if (ctx->tx_muted) {
-		input = silence;
-	}
-	else if (ctx->tx_gain_permille != MS_GAIN_UNITY) {
-		memcpy(scaled, sampv, sizeof(scaled));
-		ms_apply_gain(scaled, MS_FRAME_SAMPC, ctx->tx_gain_permille);
-		input = scaled;
-	}
-
-	encoded = opus_encode(ctx->encoder, input, MS_FRAME_SAMP_PER_CH,
-			      packet, sizeof(packet));
-	if (encoded < 0) {
-		++ctx->tx_errors;
-		record_error_locked(ctx, "opus-encode-failed", EPROTO);
-		mtx_unlock(ctx->mutex);
-		return;
-	}
-
-	err = send_rtp_locked(ctx, packet, (size_t)encoded);
-	if (err) {
-		++ctx->tx_errors;
-		record_error_locked(ctx, "rtp-send-failed", err);
-	}
-	mtx_unlock(ctx->mutex);
+	ms_lanes_process(arg, sampv, sampc);
 }
 
 
 int ms_context_audio_alloc(struct ms_context *ctx)
 {
-	int opus_err;
 	int err;
 
 	if (!ctx)
 		return EINVAL;
-
-	ctx->encoder = opus_encoder_create(MS_SRATE, MS_CHANNELS,
-					   OPUS_APPLICATION_VOIP, &opus_err);
-	if (!ctx->encoder) {
-		warning("mediasoup_bridge: opus encoder: %s\n",
-			opus_strerror(opus_err));
-		return ENOMEM;
-	}
-
-	opus_err  = opus_encoder_ctl(
-		ctx->encoder, OPUS_SET_BITRATE(ctx->bitrate_bps));
-	opus_err |= opus_encoder_ctl(ctx->encoder, OPUS_SET_VBR(1));
-	opus_err |= opus_encoder_ctl(ctx->encoder, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
-	opus_err |= opus_encoder_ctl(ctx->encoder, OPUS_SET_DTX(0));
-	if (opus_err != OPUS_OK) {
-		warning("mediasoup_bridge: opus encoder setup: %s\n",
-			opus_strerror(opus_err));
-		return EPROTO;
-	}
 
 	err = aumix_alloc(&ctx->tx_mix, MS_SRATE, MS_CHANNELS, MS_PTIME);
 	if (err)
@@ -196,13 +89,9 @@ int ms_context_audio_alloc(struct ms_context *ctx)
 	if (err)
 		return err;
 
-	ctx->tx_mbuf = mbuf_alloc(RTP_HEADER_SIZE + MS_OPUS_MAX_PACKET);
-	if (!ctx->tx_mbuf)
-		return ENOMEM;
-
 	/*
 	 * aumix callbacks are mix-minus-self. A silent sink therefore receives
-	 * the complete sum of every local caller and clocks the Opus sender.
+	 * the complete sum of every local caller and clocks the lane senders.
 	 */
 	err = aumix_source_alloc(&ctx->tx_sink, ctx->tx_mix,
 				 tx_mix_handler, ctx);
@@ -220,14 +109,8 @@ void ms_context_audio_close(struct ms_context *ctx)
 		return;
 
 	ctx->tx_sink = mem_deref(ctx->tx_sink);
-	ctx->tx_mbuf = mem_deref(ctx->tx_mbuf);
 	ctx->tx_mix = mem_deref(ctx->tx_mix);
 	ctx->rx_mix = mem_deref(ctx->rx_mix);
-
-	if (ctx->encoder) {
-		opus_encoder_destroy(ctx->encoder);
-		ctx->encoder = NULL;
-	}
 }
 
 
@@ -240,7 +123,6 @@ int ms_context_configure(struct ms_context *ctx, bool mix_local_callers,
 	size_t caller_index = 0;
 	size_t i;
 	bool config_changed;
-	int opus_err;
 
 	if (!ctx || bitrate_bps < MS_BITRATE_MIN ||
 	    bitrate_bps > MS_BITRATE_MAX)
@@ -276,19 +158,8 @@ int ms_context_configure(struct ms_context *ctx, bool mix_local_callers,
 		}
 	}
 
-	if (ctx->bitrate_bps != bitrate_bps) {
-		opus_err = opus_encoder_ctl(
-			ctx->encoder, OPUS_SET_BITRATE(bitrate_bps));
-		if (opus_err != OPUS_OK) {
-			record_error_locked(ctx, "opus-bitrate-failed", EPROTO);
-			mtx_unlock(ctx->mutex);
-			for (i = 0; i < caller_index; ++i)
-				mem_deref(callerv[i]);
-			mem_deref(callerv);
-			return EPROTO;
-		}
-		ctx->bitrate_bps = bitrate_bps;
-	}
+	/* Default for lanes opened without an explicit bitrate. */
+	ctx->bitrate_bps = bitrate_bps;
 
 	if (ctx->mix_local_callers != mix_local_callers) {
 		ctx->mix_local_callers = mix_local_callers;
@@ -305,160 +176,6 @@ int ms_context_configure(struct ms_context *ctx, bool mix_local_callers,
 		mem_deref(callerv[i]);
 	}
 	mem_deref(callerv);
-	return 0;
-}
-
-
-static void tx_ignore_recv(const struct sa *src, const struct rtp_header *hdr,
-			   struct mbuf *mb, void *arg)
-{
-	(void)src;
-	(void)hdr;
-	(void)mb;
-	(void)arg;
-}
-
-
-int ms_tx_configure(struct ms_context *ctx, const struct sa *remote,
-		    uint8_t pt, uint32_t ssrc, bool *changed)
-{
-	struct rtp_sock *candidate = NULL;
-	struct rtp_sock *retired = NULL;
-	struct rtp_sock *rtp = NULL;
-	uint16_t candidate_port = 0;
-	uint64_t generation;
-	bool shutdown;
-	bool same;
-	bool allocated = false;
-	int err;
-
-	if (!ctx || !remote || pt > 127 || !ssrc)
-		return EINVAL;
-	if (sa_af(remote) != sa_af(&ms_bind_addr))
-		return EAFNOSUPPORT;
-
-	mtx_lock(ctx->mutex);
-	if (ctx->closing) {
-		mtx_unlock(ctx->mutex);
-		return ESHUTDOWN;
-	}
-	if (ctx->tx_rtp)
-		rtp = mem_ref(ctx->tx_rtp);
-	mtx_unlock(ctx->mutex);
-
-	if (!rtp) {
-		err = ms_rtp_socket_alloc_ephemeral(&candidate, &candidate_port,
-						    tx_ignore_recv, ctx);
-		if (err) {
-			mtx_lock(ctx->mutex);
-			record_error_locked(ctx, "tx-socket-allocate-failed", err);
-			mtx_unlock(ctx->mutex);
-			return err;
-		}
-
-		mtx_lock(ctx->mutex);
-		if (ctx->closing) {
-			mtx_unlock(ctx->mutex);
-			mem_deref(candidate);
-			return ESHUTDOWN;
-		}
-		if (!ctx->tx_rtp) {
-			ctx->tx_rtp = candidate;
-			candidate = NULL;
-			ctx->tx_local_port = candidate_port;
-			++ctx->tx_socket_generation;
-			allocated = true;
-		}
-		rtp = mem_ref(ctx->tx_rtp);
-		mtx_unlock(ctx->mutex);
-		mem_deref(candidate);
-	}
-
-	mtx_lock(ctx->mutex);
-	generation = ctx->tx_socket_generation;
-	mtx_unlock(ctx->mutex);
-
-	/* The retained socket keeps all three probe sends alive without ctx lock. */
-	err = ms_send_probe(rtp, remote, 3);
-	if (err) {
-		mtx_lock(ctx->mutex);
-		if (allocated && ctx->tx_rtp == rtp &&
-		    ctx->tx_socket_generation == generation &&
-		    !ctx->tx_ready) {
-			retired = ctx->tx_rtp;
-			ctx->tx_rtp = NULL;
-			ctx->tx_local_port = 0;
-			++ctx->tx_socket_generation;
-		}
-		record_error_locked(ctx, "tx-probe-failed", err);
-		mtx_unlock(ctx->mutex);
-		mem_deref(retired);
-		mem_deref(rtp);
-		return err;
-	}
-
-	mtx_lock(ctx->mutex);
-	if (ctx->closing || ctx->tx_rtp != rtp ||
-	    ctx->tx_socket_generation != generation) {
-		shutdown = ctx->closing;
-		mtx_unlock(ctx->mutex);
-		mem_deref(rtp);
-		return shutdown ? ESHUTDOWN : EAGAIN;
-	}
-
-	same = ctx->tx_ready && ctx->tx_pt == pt && ctx->tx_ssrc == ssrc &&
-	       sa_cmp(&ctx->tx_remote, remote, SA_ALL);
-	if (!same) {
-		ctx->tx_remote = *remote;
-		ctx->tx_pt = pt;
-		ctx->tx_ssrc = ssrc;
-		ctx->tx_seq = rand_u16();
-		ctx->tx_timestamp = rand_u32();
-		ctx->tx_ready = true;
-	}
-
-	mtx_unlock(ctx->mutex);
-	mem_deref(rtp);
-	if (changed)
-		*changed = !same;
-	return 0;
-}
-
-
-int ms_tx_set_mute(struct ms_context *ctx, bool mute, bool *changed)
-{
-	if (!ctx)
-		return EINVAL;
-
-	mtx_lock(ctx->mutex);
-	if (ctx->closing) {
-		mtx_unlock(ctx->mutex);
-		return ESHUTDOWN;
-	}
-	if (changed)
-		*changed = ctx->tx_muted != mute;
-	ctx->tx_muted = mute;
-	mtx_unlock(ctx->mutex);
-
-	return 0;
-}
-
-
-int ms_tx_set_gain(struct ms_context *ctx, uint32_t permille, bool *changed)
-{
-	if (!ctx || permille > MS_GAIN_MAX)
-		return EINVAL;
-
-	mtx_lock(ctx->mutex);
-	if (ctx->closing) {
-		mtx_unlock(ctx->mutex);
-		return ESHUTDOWN;
-	}
-	if (changed)
-		*changed = ctx->tx_gain_permille != permille;
-	ctx->tx_gain_permille = permille;
-	mtx_unlock(ctx->mutex);
-
 	return 0;
 }
 

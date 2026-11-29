@@ -1,4 +1,4 @@
-import { parseControlEvent } from './http-client';
+import { tryParseControlEvent } from './http-client';
 import type {
   BridgeActiveProducer,
   BridgeApi,
@@ -396,7 +396,8 @@ export class BridgeEventSubscriber {
       return;
     }
     if (message.event !== 'bridge-event' && message.event !== 'message') return;
-    await this.dispatch(parseControlEvent(decoded));
+    const event = tryParseControlEvent(decoded);
+    if (event) await this.dispatch(event);
   }
 
   private async dispatch(event: BridgeControlEvent): Promise<void> {
@@ -428,7 +429,7 @@ export class BridgeEventSubscriber {
           this.options.sessionId,
           this.controller.signal,
         );
-        await this.options.onReconcile(active);
+        await this.options.onReconcile?.(active);
       } catch (error) {
         if (!this.controller.signal.aborted && !isAbortError(error)) {
           this.options.onError?.(error, 'reconcile');

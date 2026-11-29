@@ -13,6 +13,7 @@ export interface ReservedModuleSource {
 }
 
 export interface ModuleSourceEndpoint {
+  /** Module source id: unique per context, `<lane>/<producerId>`. */
   producerId: string;
   ip: string;
   port: number;
@@ -25,22 +26,40 @@ export interface ModuleContextConfig {
   bitrateBps: number;
 }
 
+/** Channels of the account's stereo frame: [1,1], [2,2] or [1,2]; null = none. */
+export type ModuleChannelPair = [number, number] | null;
+
+export interface ModuleLaneConfig {
+  input: ModuleChannelPair;
+  output: ModuleChannelPair;
+  /** Opus bitrate per channel; a stereo lane gets twice this. */
+  bitrateBps: number;
+}
+
 export interface TalktomeModuleController {
   openContext(key: string): Promise<void>;
   configureContext(key: string, config: ModuleContextConfig): Promise<void>;
   closeContext(key: string): Promise<void>;
+  /** Opens or reconfigures the lane of one talktome port. */
+  openLane(key: string, lane: string, config: ModuleLaneConfig): Promise<void>;
+  closeLane(key: string, lane: string): Promise<void>;
   bindTransmit(
     key: string,
+    lane: string,
     endpoint: { ip: string; port: number; payloadType: number; ssrc: number },
   ): Promise<void>;
-  setTransmitMuted(key: string, muted: boolean): Promise<void>;
-  reserveSource(key: string, producerId: string): Promise<ReservedModuleSource>;
-  addSource(key: string, endpoint: ModuleSourceEndpoint): Promise<void>;
-  removeSource(key: string, producerId: string): Promise<void>;
-  /** Linear playout gain from 0 (silent) through 1 (unchanged) to 100 (+40 dB). */
-  setSourceGain(key: string, producerId: string, gain: number): Promise<void>;
+  setTransmitMuted(key: string, lane: string, muted: boolean): Promise<void>;
   /** Linear port input gain toward talktome, 0 to 100 (+40 dB). */
-  setTransmitGain(key: string, gain: number): Promise<void>;
+  setTransmitGain(key: string, lane: string, gain: number): Promise<void>;
+  /** talktome Admin test tone: 0 (off), 400 or 1000 Hz. */
+  setTestTone(key: string, lane: string, hz: number): Promise<void>;
+  /** Audio-level trigger checked in the module every 20 ms; null turns it off. */
+  setVad(key: string, lane: string, thresholdDb: number | null): Promise<void>;
+  reserveSource(key: string, lane: string, sourceId: string): Promise<ReservedModuleSource>;
+  addSource(key: string, endpoint: ModuleSourceEndpoint): Promise<void>;
+  removeSource(key: string, sourceId: string): Promise<void>;
+  /** Linear playout gain from 0 (silent) through 1 (unchanged) to 100 (+40 dB). */
+  setSourceGain(key: string, sourceId: string, gain: number): Promise<void>;
   getStats(key: string): Promise<JsonObject>;
 }
 
@@ -58,17 +77,10 @@ export class CtrlTcpTalktomeModuleController implements TalktomeModuleController
     if (!config || typeof config.mixLocalCallers !== 'boolean') {
       throw new Error('mixLocalCallers must be a boolean');
     }
-    if (
-      !Number.isSafeInteger(config.bitrateBps) ||
-      config.bitrateBps < 6_000 ||
-      config.bitrateBps > 510_000
-    ) {
-      throw new Error('bitrateBps must be an integer from 6000 to 510000');
-    }
     await this.command('ms_ctx_config', [
       contextKey(key),
       config.mixLocalCallers ? 'party-line' : 'isolated',
-      String(config.bitrateBps),
+      bitrate(config.bitrateBps),
     ]);
   }
 
@@ -76,12 +88,42 @@ export class CtrlTcpTalktomeModuleController implements TalktomeModuleController
     await this.command('ms_ctx_close', [contextKey(key)]);
   }
 
+  async openLane(key: string, lane: string, config: ModuleLaneConfig): Promise<void> {
+    const channels = (pair: ModuleChannelPair): string[] => {
+      if (pair === null) return ['0', '0'];
+      const [left, right] = pair;
+      if (
+        !Number.isInteger(left) || !Number.isInteger(right) ||
+        left < 1 || left > 2 || right < 1 || right > 2 ||
+        (left !== right && right !== left + 1)
+      ) {
+        throw new Error('Lane channels must be 1/1, 2/2 or 1/2');
+      }
+      return [String(left), String(right)];
+    };
+    const perChannel = Number(config.bitrateBps);
+    const stereo = config.input !== null && config.input[0] !== config.input[1];
+    await this.command('ms_lane_open', [
+      contextKey(key),
+      laneId(lane),
+      ...channels(config.input),
+      ...channels(config.output),
+      bitrate(Math.min(510_000, stereo ? perChannel * 2 : perChannel)),
+    ]);
+  }
+
+  async closeLane(key: string, lane: string): Promise<void> {
+    await this.command('ms_lane_close', [contextKey(key), laneId(lane)]);
+  }
+
   async bindTransmit(
     key: string,
+    lane: string,
     endpoint: { ip: string; port: number; payloadType: number; ssrc: number },
   ): Promise<void> {
     await this.command('ms_bridge_tx', [
       contextKey(key),
+      laneId(lane),
       token(endpoint.ip, 'IP address'),
       port(endpoint.port),
       payloadType(endpoint.payloadType),
@@ -89,20 +131,49 @@ export class CtrlTcpTalktomeModuleController implements TalktomeModuleController
     ]);
   }
 
-  async setTransmitMuted(key: string, muted: boolean): Promise<void> {
+  async setTransmitMuted(key: string, lane: string, muted: boolean): Promise<void> {
     await this.command('ms_bridge_tx_mute', [
       contextKey(key),
+      laneId(lane),
       muted ? 'on' : 'off',
+    ]);
+  }
+
+  async setTransmitGain(key: string, lane: string, gain: number): Promise<void> {
+    await this.command('ms_lane_gain', [
+      contextKey(key),
+      laneId(lane),
+      gainPermille(gain, 'Transmit gain'),
+    ]);
+  }
+
+  async setTestTone(key: string, lane: string, hz: number): Promise<void> {
+    if (hz !== 0 && hz !== 400 && hz !== 1000) {
+      throw new Error('Test tone must be 0, 400 or 1000 Hz');
+    }
+    await this.command('ms_lane_tone', [contextKey(key), laneId(lane), String(hz)]);
+  }
+
+  async setVad(key: string, lane: string, thresholdDb: number | null): Promise<void> {
+    if (thresholdDb !== null && (!Number.isFinite(thresholdDb) || thresholdDb < -96 || thresholdDb > 0)) {
+      throw new Error('VAD threshold must be from -96 to 0 dB');
+    }
+    await this.command('ms_lane_vad', [
+      contextKey(key),
+      laneId(lane),
+      thresholdDb === null ? 'off' : thresholdDb.toFixed(1),
     ]);
   }
 
   async reserveSource(
     key: string,
-    producerId: string,
+    lane: string,
+    sourceId: string,
   ): Promise<ReservedModuleSource> {
     const response = await this.command('ms_src_reserve', [
       contextKey(key),
-      token(producerId, 'producer ID'),
+      laneId(lane),
+      token(sourceId, 'source ID'),
     ]);
     const decoded = decodeCommandPayload(response);
     if (!isRecord(decoded)) {
@@ -120,7 +191,7 @@ export class CtrlTcpTalktomeModuleController implements TalktomeModuleController
   async addSource(key: string, endpoint: ModuleSourceEndpoint): Promise<void> {
     await this.command('ms_bridge_addsrc', [
       contextKey(key),
-      token(endpoint.producerId, 'producer ID'),
+      token(endpoint.producerId, 'source ID'),
       token(endpoint.ip, 'IP address'),
       port(endpoint.port),
       payloadType(endpoint.payloadType),
@@ -130,23 +201,19 @@ export class CtrlTcpTalktomeModuleController implements TalktomeModuleController
     ]);
   }
 
-  async removeSource(key: string, producerId: string): Promise<void> {
+  async removeSource(key: string, sourceId: string): Promise<void> {
     await this.command('ms_bridge_delsrc', [
       contextKey(key),
-      token(producerId, 'producer ID'),
+      token(sourceId, 'source ID'),
     ]);
   }
 
-  async setSourceGain(key: string, producerId: string, gain: number): Promise<void> {
+  async setSourceGain(key: string, sourceId: string, gain: number): Promise<void> {
     await this.command('ms_src_gain', [
       contextKey(key),
-      token(producerId, 'producer ID'),
+      token(sourceId, 'source ID'),
       gainPermille(gain, 'Source gain'),
     ]);
-  }
-
-  async setTransmitGain(key: string, gain: number): Promise<void> {
-    await this.command('ms_ctx_gain', [contextKey(key), gainPermille(gain, 'Transmit gain')]);
   }
 
   async getStats(key: string): Promise<JsonObject> {
@@ -214,6 +281,21 @@ function contextKey(value: string): string {
     throw new Error('Module context key is not command-safe');
   }
   return result;
+}
+
+function laneId(value: string): string {
+  const result = token(value, 'lane id');
+  if (result.length > 60 || !/^[A-Za-z0-9_.:-]+$/.test(result)) {
+    throw new Error('Module lane id is not command-safe');
+  }
+  return result;
+}
+
+function bitrate(value: number): string {
+  if (!Number.isSafeInteger(value) || value < 6_000 || value > 510_000) {
+    throw new Error('bitrateBps must be an integer from 6000 to 510000');
+  }
+  return String(value);
 }
 
 function token(value: string, label: string): string {

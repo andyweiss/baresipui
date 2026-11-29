@@ -23,8 +23,15 @@ enum {
 	MS_CALL_TOKEN_HEX_LEN = 64,
 	MS_CALL_TOKEN_SIZE   = MS_CALL_TOKEN_HEX_LEN + 1,
 	MS_PRODUCER_SIZE     = 128,
+	MS_LANE_SIZE         = 64,
+	/* Talktome ports per SIP account; a stereo codec needs two. */
+	MS_MAX_LANES         = 8,
+	/* Test tone level, about -18 dBFS like talktome's bridge-client. */
+	MS_TONE_AMPLITUDE    = 4125,
 	MS_ERROR_SIZE        = 96,
 	MS_TELEMETRY_MS      = 200,
+	/* Audio-level trigger check: one mixer frame. */
+	MS_VAD_MS            = 20,
 	MS_KEEPALIVE_MS      = 1000,
 	MS_ACTIVITY_HOLD_MS  = 400,
 	MS_PROBE_INTERVAL_MS = 15,
@@ -44,6 +51,7 @@ enum {
 struct ms_context;
 struct ms_caller;
 struct ms_source;
+struct ms_lane;
 
 
 struct ms_port_pool {
@@ -103,6 +111,10 @@ struct ms_source {
 	struct le le;
 	struct ms_context *ctx;
 	char producer_id[MS_PRODUCER_SIZE];
+	/* Lane (talktome port) whose output channels this source plays on. */
+	char lane_id[MS_LANE_SIZE];
+	uint8_t out_left;
+	uint8_t out_right;
 	struct rtp_sock *rtp;
 	struct sa remote;
 	struct jbuf *jbuf;
@@ -135,17 +147,24 @@ struct ms_source {
 };
 
 
-struct ms_context {
+/*
+ * One lane per talktome bridge port on this SIP account.  A lane picks
+ * channels of the account's stereo frame: in_left == in_right selects one
+ * channel (mono producer), 1/2 the pair (stereo producer); 0 means none.
+ * Its own Opus encoder and plain-RTP producer let ch1 and ch2 of one SIP
+ * call reach two different talktome users and conferences.
+ */
+struct ms_lane {
 	struct le le;
-	char key[MS_KEY_SIZE];
-	mtx_t *mutex;
-	mtx_t *pairing_mutex;
-	struct aumix *tx_mix;
-	struct aumix *rx_mix;
-	struct aumix_source *tx_sink;
-	struct list callers;
-	struct list sources;
+	struct ms_context *ctx;
+	char id[MS_LANE_SIZE];
+	uint8_t in_left;
+	uint8_t in_right;
+	uint8_t out_left;
+	uint8_t out_right;
+	int enc_channels;
 	OpusEncoder *encoder;
+	int bitrate_bps;
 	struct rtp_sock *tx_rtp;
 	struct sa tx_remote;
 	struct mbuf *tx_mbuf;
@@ -159,19 +178,45 @@ struct ms_context {
 	bool tx_muted;
 	/* Port input gain in 1/1000, applied before encoding. */
 	uint32_t tx_gain_permille;
-	bool mix_local_callers;
-	bool closing;
-	int bitrate_bps;
+	/* talktome Admin test tone (0, 400 or 1000 Hz) replaces the input. */
+	uint32_t tone_hz;
+	uint32_t tone_sample;
 	uint64_t tx_packets;
 	uint64_t tx_bytes;
 	uint64_t tx_errors;
 	uint64_t tx_last_frame_ms;
 	double tx_level_dbfs;
+	double tx_peak_dbfs;
+	/* Audio-level trigger: loudest frame since the last check. */
+	bool vad_enabled;
+	bool vad_active_sent;
+	double vad_threshold_dbfs;
+	double vad_level_dbfs;
 	bool tx_active_sent;
 	bool rx_active_sent;
 	bool telemetry_initialized;
 	uint64_t tx_telemetry_ms;
 	uint64_t rx_telemetry_ms;
+	bool closing;
+};
+
+
+struct ms_context {
+	struct le le;
+	char key[MS_KEY_SIZE];
+	mtx_t *mutex;
+	mtx_t *pairing_mutex;
+	struct aumix *tx_mix;
+	struct aumix *rx_mix;
+	struct aumix_source *tx_sink;
+	struct list callers;
+	struct list sources;
+	struct list lanes;
+	bool mix_local_callers;
+	bool closing;
+	/* Default bitrate per channel for lanes opened without one. */
+	int bitrate_bps;
+	uint64_t tx_last_frame_ms;
 	char last_error[MS_ERROR_SIZE];
 	int last_errno;
 	uint64_t error_generation;
@@ -204,10 +249,26 @@ int ms_audio_register(void);
 void ms_audio_unregister(void);
 size_t ms_audio_active_devices(void);
 
-int ms_tx_configure(struct ms_context *ctx, const struct sa *remote,
-		    uint8_t pt, uint32_t ssrc, bool *changed);
-int ms_tx_set_mute(struct ms_context *ctx, bool mute, bool *changed);
-int ms_tx_set_gain(struct ms_context *ctx, uint32_t permille, bool *changed);
+int ms_lane_open(struct ms_context *ctx, const char *lane_id,
+		 uint8_t in_left, uint8_t in_right, uint8_t out_left,
+		 uint8_t out_right, int bitrate_bps, bool *created,
+		 bool *changed);
+int ms_lane_close(struct ms_context *ctx, const char *lane_id,
+		  bool *changed);
+struct ms_lane *ms_lane_find(struct ms_context *ctx, const char *lane_id);
+void ms_lanes_process(struct ms_context *ctx, const int16_t *sampv,
+		      size_t sampc);
+int ms_tx_configure(struct ms_context *ctx, const char *lane_id,
+		    const struct sa *remote, uint8_t pt, uint32_t ssrc,
+		    bool *changed, uint16_t *local_port);
+int ms_tx_set_mute(struct ms_context *ctx, const char *lane_id, bool mute,
+		   bool *changed);
+int ms_tx_set_gain(struct ms_context *ctx, const char *lane_id,
+		   uint32_t permille, bool *changed);
+int ms_tx_set_tone(struct ms_context *ctx, const char *lane_id,
+		   uint32_t hz, bool *changed);
+int ms_lane_set_vad(struct ms_context *ctx, const char *lane_id, bool enable,
+		    double threshold_dbfs);
 void ms_apply_gain(int16_t *sampv, size_t sampc, uint32_t permille);
 
 int ms_port_pool_init(uint16_t first, uint16_t last);
@@ -221,8 +282,10 @@ void ms_rtp_socket_release(struct rtp_sock **rtpp, size_t *pool_index);
 int ms_send_probe(struct rtp_sock *rtp, const struct sa *remote,
 		  unsigned count);
 
-int ms_source_reserve(struct ms_context *ctx, const char *producer_id,
-		      struct ms_source **srcp, bool *created);
+int ms_source_reserve(struct ms_context *ctx, const char *lane_id,
+		      const char *producer_id, struct ms_source **srcp,
+		      bool *created);
+size_t ms_sources_remove_lane(struct ms_context *ctx, const char *lane_id);
 struct ms_source *ms_source_find(struct ms_context *ctx,
 				 const char *producer_id);
 int ms_source_activate(struct ms_source *src, const struct sa *remote,

@@ -152,13 +152,30 @@ describe('talktome mapping transaction journal recovery', () => {
     await expect(access(journalPath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('recovers a legacy user journal mapping that omits endpointKind', async () => {
+  it('recovers a journal mapping written before config version 2', async () => {
     const { configPath, accountsPath, journalPath } = await makePaths();
     const mapping = makeMapping({
+      label: 'studio',
       previousAudioSource: 'alsa,original-in',
       previousAudioPlayer: 'alsa,original-out',
+      gpio: {
+        inputs: [{ gpi: 2, port: 'user-41', action: 'ptt', talkTo: { kind: 'targets', targets: [{ type: 'conference', id: 9 }] } }],
+        outputs: [{ gpo: 3, port: 'user-41' }],
+      },
     });
-    const { endpointKind: _endpointKind, ...legacyMapping } = mapping;
+    // The version 1 shape: talktome endpoint and PTT chosen in baresipui.
+    const legacyMapping = {
+      enabled: true,
+      key: 'studio',
+      talktomeUserId: 41,
+      target: { type: 'conference', id: 9 },
+      ptt: { mode: 'external', thresholdDb: -45, holdMs: 300, gpi: 2 },
+      tally: { activeGpo: 3 },
+      mixLocalCallers: true,
+      bitrateBps: 64_000,
+      previousAudioSource: 'alsa,original-in',
+      previousAudioPlayer: 'alsa,original-out',
+    };
     const originalAccounts = [
       '"Studio"<sip:studio@example.com>;audio_source=mediasoup,studio;audio_player=mediasoup,studio',
       '',
@@ -302,8 +319,7 @@ describe('talktome mapping transaction journal recovery', () => {
 
     const operatorMapping = makeMapping({
       key: 'operator-selection',
-      talktomeUserId: 99,
-      target: { type: 'user', id: 99 },
+      label: 'Operator choice',
       previousAudioSource: 'alsa,operator-in',
       previousAudioPlayer: 'alsa,operator-out',
     });
