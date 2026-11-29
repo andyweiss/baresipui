@@ -368,6 +368,29 @@ describe('TalktomeBridgeHttpClient', () => {
     ]);
   });
 
+  it('falls back to the configured key when the adopted bridge token is rejected', async () => {
+    const announced = {
+      bridge: { id: 'bridge-main' },
+      bridgeToken: 'bridge-token-1',
+      config: { bridgeId: 'bridge-main', revision: 'r1', ports: [] },
+    };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(announced))
+      .mockResolvedValueOnce(jsonResponse({ error: 'Unauthorized' }, 401))
+      .mockResolvedValueOnce(jsonResponse({ ...announced, bridgeToken: 'bridge-token-2' }));
+    const client = new TalktomeBridgeHttpClient({
+      baseUrl: 'https://bridge.test',
+      token: 'api-key',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+    const request = { bridgeId: 'bridge-main', platform: 'test', inventory: { host: 'x', devices: [] } };
+    await client.announce(request);
+    await client.announce(request);
+
+    const auth = fetchMock.mock.calls.map(([, init]) => new Headers((init as RequestInit).headers).get('authorization'));
+    expect(auth).toEqual(['Bearer api-key', 'Bearer bridge-token-1', 'Bearer api-key']);
+  });
+
   it('ignores control events this bridge does not know instead of failing the batch', async () => {
     const fetchMock = vi.fn(async () =>
       jsonResponse({

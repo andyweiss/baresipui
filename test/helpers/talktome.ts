@@ -48,6 +48,7 @@ export interface UserPortOptions {
   thresholdDb?: number;
   catalog?: TalktomeTarget[];
   inputGainDb?: number;
+  outputGainDb?: number;
   testToneHz?: number;
 }
 
@@ -81,9 +82,14 @@ export function makeUserPort(options: UserPortOptions): BridgeUserPort {
       thresholdDb: options.thresholdDb ?? -45,
     },
     triggerTargets: dedupe(catalog).map((target) => ({ ...target, name: `${target.type} ${target.id}` })),
-    ...(options.inputGainDb === undefined
+    ...(options.inputGainDb === undefined && options.outputGainDb === undefined
       ? {}
-      : { audioLevels: { input: { gainDb: options.inputGainDb, muted: false }, output: { gainDb: 0, muted: false } } }),
+      : {
+          audioLevels: {
+            input: { gainDb: options.inputGainDb ?? 0, muted: false },
+            output: { gainDb: options.outputGainDb ?? 0, muted: false },
+          },
+        }),
     testToneHz: options.testToneHz ?? 0,
     updatedAt: null,
   };

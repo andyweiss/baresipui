@@ -136,6 +136,13 @@ export function validateTalktomeBridgeConfig(value: unknown): TalktomeBridgeConf
 
   const accounts: Record<string, TalktomeAccountMapping> = {};
   const contextKeys = new Map<string, string>();
+  // Saved keys win; generated defaults step around them and each other, so
+  // sip:100@a and sip:100@b get "100" and "100-2".
+  const usedKeys = new Set(
+    Object.values(value.accounts)
+      .map((mapping) => (isRecord(mapping) ? mapping.key : undefined))
+      .filter((key): key is string => typeof key === 'string' && key !== ''),
+  );
   for (const [rawUri, rawMapping] of Object.entries(value.accounts)) {
     let accountUri: string;
     try {
@@ -151,8 +158,8 @@ export function validateTalktomeBridgeConfig(value: unknown): TalktomeBridgeConf
 
     const location = `accounts.${rawUri}`;
     const mapping = legacy || isLegacyMapping(rawMapping)
-      ? migrateLegacyMapping(rawMapping, accountUri, location, issues)
-      : normalizeMapping(rawMapping, accountUri, location, issues);
+      ? migrateLegacyMapping(rawMapping, accountUri, location, issues, usedKeys)
+      : normalizeMapping(rawMapping, accountUri, location, issues, usedKeys);
     if (!mapping) continue;
     const keyOwner = contextKeys.get(mapping.key);
     if (keyOwner) {
@@ -442,9 +449,14 @@ function defaultLabel(accountUri: string): string {
   return accountUri.slice(4, accountUri.indexOf('@')).slice(0, MAX_LABEL_LENGTH) || 'SIP';
 }
 
-function defaultKey(accountUri: string): string {
+/** Key generated from the SIP user, unique among `used`, which it joins. */
+function defaultKey(accountUri: string, used: Set<string>): string {
   const user = accountUri.slice(4, accountUri.indexOf('@')).replace(/[^A-Za-z0-9_.-]/g, '-');
-  return (user || 'sip').slice(0, MAX_CONTEXT_KEY_LENGTH);
+  const base = (user || 'sip').slice(0, MAX_CONTEXT_KEY_LENGTH - 4);
+  let key = base;
+  for (let suffix = 2; used.has(key); suffix += 1) key = `${base}-${suffix}`;
+  used.add(key);
+  return key;
 }
 
 function normalizeMapping(
@@ -452,6 +464,7 @@ function normalizeMapping(
   accountUri: string,
   location: string,
   issues: string[],
+  usedKeys: Set<string> = new Set(),
 ): TalktomeAccountMapping | undefined {
   if (!isRecord(value)) {
     issues.push(`${location} must be an object`);
@@ -464,7 +477,7 @@ function normalizeMapping(
     location,
     issues,
   );
-  return buildMapping(value, accountUri, location, issues);
+  return buildMapping(value, accountUri, location, issues, usedKeys);
 }
 
 function buildMapping(
@@ -472,12 +485,13 @@ function buildMapping(
   accountUri: string,
   location: string,
   issues: string[],
+  usedKeys: Set<string> = new Set(),
 ): TalktomeAccountMapping | undefined {
   const before = issues.length;
   const enabled = value.enabled ?? TALKTOME_ACCOUNT_DEFAULTS.enabled;
   if (typeof enabled !== 'boolean') issues.push(`${location}.enabled must be a boolean`);
 
-  const key = value.key === undefined || value.key === '' ? defaultKey(accountUri) : value.key;
+  const key = value.key === undefined || value.key === '' ? defaultKey(accountUri, usedKeys) : value.key;
   if (
     typeof key !== 'string' ||
     key.length > MAX_CONTEXT_KEY_LENGTH ||
@@ -701,6 +715,7 @@ function migrateLegacyMapping(
   accountUri: string,
   location: string,
   issues: string[],
+  usedKeys: Set<string> = new Set(),
 ): TalktomeAccountMapping | undefined {
   if (!isRecord(value)) {
     issues.push(`${location} must be an object`);
@@ -741,6 +756,7 @@ function migrateLegacyMapping(
     accountUri,
     location,
     issues,
+    usedKeys,
   );
 }
 

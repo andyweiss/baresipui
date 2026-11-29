@@ -100,10 +100,13 @@ export class TalktomeBridgeHttpClient implements BridgeApi {
   private readonly requestTimeoutMs: number;
   private readonly fetchImplementation: typeof globalThis.fetch;
   private readonly adoptAnnouncedBridgeToken: boolean;
+  /** The configured credential; announce falls back to it when a bridge token stops working. */
+  private configuredToken: string;
 
   constructor(options: TalktomeBridgeHttpClientOptions) {
     this.baseUrl = normalizeTalktomeBaseUrl(options.baseUrl);
     this.token = requireToken(options.token);
+    this.configuredToken = this.token;
     this.authMode = options.authMode ?? 'bearer';
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
     if (
@@ -122,15 +125,21 @@ export class TalktomeBridgeHttpClient implements BridgeApi {
 
   setToken(token: string): void {
     this.token = requireToken(token);
+    this.configuredToken = this.token;
   }
 
   async announce(request: BridgeAnnounceRequest): Promise<BridgeAnnounceResponse> {
-    const response = await this.requestJson(
-      'POST',
-      '/api/v1/bridge/announce',
-      request,
-      parseAnnounceResponse,
-    );
+    let response: BridgeAnnounceResponse;
+    try {
+      response = await this.requestJson('POST', '/api/v1/bridge/announce', request, parseAnnounceResponse);
+    } catch (error) {
+      // An adopted bridge token dies when the bridge is removed in Admin;
+      // the configured key can still register it again.
+      const status = error instanceof BridgeHttpError ? error.status : undefined;
+      if ((status !== 401 && status !== 403) || this.token === this.configuredToken) throw error;
+      this.token = this.configuredToken;
+      response = await this.requestJson('POST', '/api/v1/bridge/announce', request, parseAnnounceResponse);
+    }
     if (this.adoptAnnouncedBridgeToken && response.bridgeToken) {
       this.token = response.bridgeToken;
     }

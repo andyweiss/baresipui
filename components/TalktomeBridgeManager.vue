@@ -646,8 +646,9 @@ function addOutput(uri: string) {
   });
 }
 
-function payloadFrom(uri: string, enabled: boolean): TalktomeAccountMappingInput {
-  const draft = drafts[uri];
+/** The saved settings, or with `useDraft` the edits on the card. */
+function payloadFrom(uri: string, enabled: boolean, useDraft = true): TalktomeAccountMappingInput {
+  const draft = useDraft ? drafts[uri] : undefined;
   const mapping = mappingFor(uri);
   if (!draft) {
     return mapping
@@ -680,7 +681,7 @@ function payloadFrom(uri: string, enabled: boolean): TalktomeAccountMappingInput
   };
 }
 
-async function putAccount(uri: string, body: TalktomeAccountMappingInput) {
+async function putAccount(uri: string, body: TalktomeAccountMappingInput, keepDraft = false) {
   busyAccount.value = uri;
   actionError.value = '';
   actionMessage.value = '';
@@ -694,7 +695,7 @@ async function putAccount(uri: string, body: TalktomeAccountMappingInput) {
       : result.requiresRestart
         ? 'Saved, but baresip could not take over the new audio devices; restart baresip before the next call.'
         : 'Saved.';
-    delete drafts[uri];
+    if (!keepDraft) delete drafts[uri];
     await loadConfig();
   } catch (error) {
     actionError.value = apiErrorMessage(error, 'Saving failed');
@@ -703,8 +704,9 @@ async function putAccount(uri: string, body: TalktomeAccountMappingInput) {
   }
 }
 
+/** Exposure changes only that: unsaved GPIO edits stay a draft. */
 function toggleExposure(uri: string, enabled: boolean) {
-  return putAccount(uri, payloadFrom(uri, enabled));
+  return putAccount(uri, payloadFrom(uri, enabled, false), true);
 }
 
 function saveAccount(uri: string) {

@@ -55,6 +55,22 @@ describe('talktome bridge configuration (version 2)', () => {
     });
   });
 
+  it('gives accounts with the same SIP user distinct generated keys, after the saved ones', () => {
+    const config = validateTalktomeBridgeConfig({
+      version: 2,
+      accounts: {
+        'sip:100@a.example': {},
+        'sip:100@b.example': {},
+        'sip:200@a.example': { key: '100-2' },
+      },
+    });
+    expect(Object.fromEntries(Object.entries(config.accounts).map(([uri, mapping]) => [uri, mapping.key]))).toEqual({
+      'sip:100@a.example': '100',
+      'sip:100@b.example': '100-3',
+      'sip:200@a.example': '100-2',
+    });
+  });
+
   it('accepts GPIO rules that key talktome ports and drive tally outputs', () => {
     const config = validateTalktomeBridgeConfig({
       version: 2,

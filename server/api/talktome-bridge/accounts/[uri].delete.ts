@@ -34,8 +34,9 @@ export default defineEventHandler(async (event) => {
   await manager.load();
 
   let requiresRestart = false;
-  await withTalktomeAccountLifecycleLock(accountUri, () =>
-    withTalktomeMappingJournal(
+  let liveAccountError: string | undefined;
+  await withTalktomeAccountLifecycleLock(accountUri, async () => {
+    await withTalktomeMappingJournal(
       manager,
       environment.accountsConfigPath,
       async (journal) => {
@@ -104,15 +105,15 @@ export default defineEventHandler(async (event) => {
           },
         );
       },
-    ),
-  );
-
-  // New audio devices take effect in the running baresip without a restart.
-  let liveAccountError: string | undefined;
-  if (requiresRestart) {
-    liveAccountError = await applyLiveAccountAudio(environment.accountsConfigPath, accountUri);
-    if (!liveAccountError) requiresRestart = false;
-  }
+    );
+    // New audio devices take effect in the running baresip without a
+    // restart. Still under the lock, and only while no call has arrived
+    // since the check above: re-creating the UA would end it.
+    if (requiresRestart && !accountHasActiveCall(accountUri)) {
+      liveAccountError = await applyLiveAccountAudio(environment.accountsConfigPath, accountUri);
+      if (!liveAccountError) requiresRestart = false;
+    }
+  });
 
   let runtimeError: string | undefined;
   const runtime = getTalktomeBridgeRuntime();
@@ -135,6 +136,11 @@ export default defineEventHandler(async (event) => {
     ...(runtimeError ? { runtimeError } : {}),
   };
 });
+
+function accountHasActiveCall(accountUri: string): boolean {
+  return stateManager.getCallsByAccount(accountUri).some((call) => call.state !== 'Closing') ||
+    Boolean(stateManager.getTalktomeBridgeStatus(accountUri)?.activeCallIds.length);
+}
 
 function assertNoActiveCallConflict(
   accountUri: string,

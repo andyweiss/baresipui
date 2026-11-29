@@ -466,33 +466,40 @@ static void vad_context(struct ms_context *ctx)
 }
 
 
+/* Reused every tick: the trigger check runs 50 times a second. */
+static struct ms_context **vad_contextv;
+static size_t vad_capacity;
+
+
 static void vad_handler(void *arg)
 {
-	struct ms_context **contextv = NULL;
 	struct le *le;
-	size_t context_count;
-	size_t context_index = 0;
+	size_t count = 0;
 	size_t i;
 	(void)arg;
 
 	tmr_start(&vad_tmr, MS_VAD_MS, vad_handler, NULL);
 
 	mtx_lock(ms_contexts_mutex);
-	context_count = list_count(&ms_contexts);
-	if (context_count) {
-		contextv = mem_zalloc(context_count * sizeof(*contextv), NULL);
-		if (contextv) {
-			for (le = ms_contexts.head; le; le = le->next)
-				contextv[context_index++] = mem_ref(le->data);
+	if (list_count(&ms_contexts) > vad_capacity) {
+		const size_t capacity = list_count(&ms_contexts) + 8;
+		/* Allocates on the first call, grows afterwards. */
+		struct ms_context **grown = mem_reallocarray(
+			vad_contextv, capacity, sizeof(*vad_contextv), NULL);
+
+		if (grown) {
+			vad_contextv = grown;
+			vad_capacity = capacity;
 		}
 	}
+	for (le = ms_contexts.head; le && count < vad_capacity; le = le->next)
+		vad_contextv[count++] = mem_ref(le->data);
 	mtx_unlock(ms_contexts_mutex);
 
-	for (i = 0; i < context_index; ++i) {
-		vad_context(contextv[i]);
-		mem_deref(contextv[i]);
+	for (i = 0; i < count; ++i) {
+		vad_context(vad_contextv[i]);
+		vad_contextv[i] = mem_deref(vad_contextv[i]);
 	}
-	mem_deref(contextv);
 }
 
 
@@ -643,6 +650,8 @@ static int module_close(void)
 
 	tmr_cancel(&telemetry_tmr);
 	tmr_cancel(&vad_tmr);
+	vad_contextv = mem_deref(vad_contextv);
+	vad_capacity = 0;
 	ms_commands_unregister();
 	active = ms_audio_active_devices();
 	ms_audio_unregister();

@@ -182,6 +182,8 @@ const DEFAULT_STATUS_INTERVAL_MS = 3_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 const DEFAULT_VAD_HOLD_MS = 300;
 const TAP_TO_LOCK_MS = 400;
+/** Lanes per module context (MS_MAX_LANES in mediasoup_bridge.h). */
+const MAX_PORTS_PER_ACCOUNT = 8;
 const INITIAL_RETRY_MS = 2_000;
 const MAX_RETRY_MS = 30_000;
 const INITIAL_PTT_SAFETY_RETRY_MS = 500;
@@ -593,12 +595,21 @@ export class TalktomeBridgeOrchestrator {
     const wanted = new Map<string, { port: BridgePort; input: [number, number] | null; output: [number, number] | null }>();
     account.portIssues.clear();
     if (mapping?.enabled) {
-      account.key = mapping.key;
-      for (const port of this.config?.ports ?? []) {
-        const placement = this.placePort(port);
-        if (placement.account !== account.accountUri) continue;
+      const placed = (this.config?.ports ?? [])
+        .map((port) => ({ port, placement: this.placePort(port) }))
+        .filter(({ placement }) => placement.account === account.accountUri)
+        .sort((left, right) => left.port.id.localeCompare(right.port.id, undefined, { numeric: true }));
+      for (const { port, placement } of placed) {
         if (placement.issue) {
           account.portIssues.set(port.id, placement.issue);
+          continue;
+        }
+        // The module holds a fixed number of lanes per account.
+        if (wanted.size >= MAX_PORTS_PER_ACCOUNT) {
+          account.portIssues.set(
+            port.id,
+            `More than ${MAX_PORTS_PER_ACCOUNT} TalkToMe ports use this SIP account`,
+          );
           continue;
         }
         wanted.set(port.id, { port, input: placement.input ?? null, output: placement.output ?? null });
@@ -619,12 +630,15 @@ export class TalktomeBridgeOrchestrator {
     }
     if (!live || contextStale) {
       await this.closeContext(account);
-      if (!live) {
-        account.lastError = undefined;
-        this.clearRetry(account);
-        this.emitStatus(account);
-        return;
-      }
+    }
+    // Module calls of running ports use the key of the open context; a new
+    // key applies only once the old context is gone.
+    if (mapping?.enabled && !account.contextOpen) account.key = mapping.key;
+    if (!live) {
+      account.lastError = undefined;
+      this.clearRetry(account);
+      this.emitStatus(account);
+      return;
     }
 
     try {

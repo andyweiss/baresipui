@@ -518,4 +518,105 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
       commandId: 'pc1', ok: true, report: expect.objectContaining({ audioStates: [expect.objectContaining({ volume: 0.5 })] }),
     }));
   });
+
+  it('tears ports of a renamed key down on the old context before opening the new one', async () => {
+    const accounts: Record<string, TalktomeAccountMapping> = { [ACCOUNT_URI]: makeMapping() };
+    const harness = makeBridgeHarness(accounts, [makeUserPort({ userId: 41 })], {
+      'session-user-41': [makeActiveProducer('remote-a')],
+    });
+    const orchestrator = new TalktomeBridgeOrchestrator({
+      bridgeId: 'bridge-main',
+      api: asBridgeApi(harness.api),
+      module: asModule(harness.module),
+      accounts: harness.accounts,
+      buildAnnouncement: () => ({ bridgeId: 'bridge-main', platform: 'test', inventory: { host: 'x', devices: [] } }),
+      configPollIntervalMs: 60_000,
+      statusIntervalMs: 10_000,
+    });
+    orchestrators.push(orchestrator);
+    await orchestrator.initialize();
+    await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+
+    accounts[ACCOUNT_URI] = makeMapping({ key: 'studio2' });
+    harness.setPorts([makeUserPort({ userId: 41, key: 'studio2' })]);
+    harness.module.setTransmitMuted.mockClear();
+    await orchestrator.refreshAccounts();
+
+    expect(harness.module.setTransmitMuted).toHaveBeenCalledWith(ACCOUNT_KEY, 'user-41', true);
+    expect(harness.module.removeSource).toHaveBeenCalledWith(ACCOUNT_KEY, 'user-41/remote-a');
+    expect(harness.module.closeContext).toHaveBeenCalledWith(ACCOUNT_KEY);
+    expect(harness.module.openContext).toHaveBeenLastCalledWith('studio2');
+    expect(harness.module.openLane).toHaveBeenLastCalledWith('studio2', 'user-41', expect.any(Object));
+  });
+
+  it('reports ports beyond the module lane limit as a problem instead of retrying them', async () => {
+    const ports = Array.from({ length: 9 }, (_, index) => makeUserPort({ userId: 41 + index, channel: [1, 1] }));
+    const { harness, orchestrator } = setup(ports);
+    await orchestrator.initialize();
+    await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+
+    expect(harness.module.openLane).toHaveBeenCalledTimes(8);
+    expect(orchestrator.getStatus(ACCOUNT_URI)!.ports.find((port) => port.portId === 'user-49')).toMatchObject({
+      phase: 'failed', lastError: 'More than 8 TalkToMe ports use this SIP account',
+    });
+  });
+
+  it('folds the Admin output gain into every stream gain', async () => {
+    const { harness, orchestrator } = setup(
+      [makeUserPort({ userId: 41, outputGainDb: -6 })],
+      makeMapping(),
+      {},
+      { 'session-user-41': [makeActiveProducer('remote-a')] },
+    );
+    await orchestrator.initialize();
+    await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+    // talktome's default target volume 0.9 times -6 dB.
+    expect(harness.module.setSourceGain).toHaveBeenCalledWith(ACCOUNT_KEY, 'user-41/remote-a', expect.closeTo(0.9 * 10 ** (-6 / 20), 4));
+  });
+
+  it('answers Companion volume commands with the new state and applies it', async () => {
+    const { harness, orchestrator } = setup(
+      [makeUserPort({ userId: 41 })],
+      makeMapping(),
+      {},
+      { 'session-user-41': [{ ...makeActiveProducer('remote-a'), appData: { type: 'conference', id: 9 } }] },
+    );
+    await orchestrator.initialize();
+    await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+    await harness.waitForStream('session-user-41');
+
+    harness.emitEvent('session-user-41', {
+      id: 'v1', event: 'api-target-audio-command', at: 'now',
+      payload: { commandId: 'vc1', action: 'mute-toggle', targetType: 'conference', targetId: 9 },
+    });
+    await settleAsync();
+    expect(harness.module.setSourceGain).toHaveBeenLastCalledWith(ACCOUNT_KEY, 'user-41/remote-a', 0);
+    expect(harness.api.sendCommandResult).toHaveBeenLastCalledWith('session-user-41', expect.objectContaining({
+      commandId: 'vc1', ok: true, muted: true,
+    }));
+  });
+
+  it('drives talk from remote panel press, lock and stop, and rejects routing changes', async () => {
+    const { harness, orchestrator } = setup([makeUserPort({ userId: 41, mode: 'external', targets: [] })]);
+    await orchestrator.initialize();
+    await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+    await harness.waitForStream('session-user-41');
+    const panel = (id: string, payload: Record<string, unknown>) => harness.emitEvent('session-user-41', {
+      id, event: 'panel-command', at: 'now', payload: { commandId: id, ...payload },
+    });
+
+    panel('p1', { kind: 'talk', action: 'lock', targetType: 'conference', targetId: 10 });
+    await settleAsync();
+    expect(orchestrator.getStatus(ACCOUNT_URI)!.ports[0]).toMatchObject({ pttLive: true, pttLocked: true });
+
+    panel('p2', { kind: 'talk', action: 'stop' });
+    await settleAsync();
+    expect(orchestrator.getStatus(ACCOUNT_URI)!.ports[0]).toMatchObject({ pttLive: false, pttLocked: false });
+
+    panel('p3', { kind: 'production', patch: {} });
+    panel('p4', { kind: 'preferences', patch: { preferredAudioInput: 'x' } });
+    await settleAsync();
+    expect(harness.api.sendCommandResult).toHaveBeenCalledWith('session-user-41', expect.objectContaining({ commandId: 'p3', ok: false }));
+    expect(harness.api.sendCommandResult).toHaveBeenCalledWith('session-user-41', expect.objectContaining({ commandId: 'p4', ok: false }));
+  });
 });
