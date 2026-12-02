@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readTalktomeBridgeEnvironment } from '~/server/services/talktome/env';
+import { DEFAULT_TALKTOME_TESTED_VERSION } from '~/server/services/talktome/version';
 
 const environmentNames = [
   'TALKTOME_BRIDGE_ENABLED',
@@ -35,7 +36,7 @@ describe('talktome runtime environment boundary', () => {
       configPath: '/config/talktome-bridge.json',
       accountsConfigPath: '/config/accounts',
       commandTimeoutMs: 5_000,
-      testedVersion: '1.1.3',
+      testedVersion: DEFAULT_TALKTOME_TESTED_VERSION,
       serverVersionOverride: '',
     });
 

@@ -7,7 +7,7 @@
  * suffixes that do not encode a newer release.
  */
 
-export const DEFAULT_TALKTOME_TESTED_VERSION = '1.1.3';
+export const DEFAULT_TALKTOME_TESTED_VERSION = '1.6.9';
 
 export interface ParsedTalktomeVersion {
   /** major.minor.patch */

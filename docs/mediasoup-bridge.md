@@ -115,7 +115,7 @@ receives no API credentials.
 | `TALKTOME_BRIDGE_COMMAND_TIMEOUT_MS` | `5000` | No | ctrl_tcp module-command timeout in milliseconds; valid range is `100`–`120000`. |
 | `TALKTOME_DEFAULT_AUDIO_SOURCE` | empty | No | Source restored if an account has no recorded previous non-bridge source. |
 | `TALKTOME_DEFAULT_AUDIO_PLAYER` | empty | No | Player restored if an account has no recorded previous non-bridge player. |
-| `TALKTOME_TESTED_VERSION` | `1.1.3` | No | Highest talktome server release this bridge build was verified against. Baked into the image at build time from the repo-root `TALKTOME_TESTED_VERSION` file (read by the release workflow and passed as a Docker build `ARG`); not listed in the shipped compose files. Power users can override it by adding `TALKTOME_TESTED_VERSION=<version>` back to a service's `environment:` (directly or via a compose override file). When the connected server reports a newer `appVersion`, the UI shows a warning. |
+| `TALKTOME_TESTED_VERSION` | `1.6.9` | No | Highest talktome server release this bridge build was verified against. Baked into the image at build time from the repo-root `TALKTOME_TESTED_VERSION` file (read by the release workflow and passed as a Docker build `ARG`); not listed in the shipped compose files. Power users can override it by adding `TALKTOME_TESTED_VERSION=<version>` back to a service's `environment:` (directly or via a compose override file). When the connected server reports a newer `appVersion`, the UI shows a warning. |
 | `TALKTOME_SERVER_VERSION` | empty | No | Optional known server version used only when health/announce omit `appVersion` (as of talktome v1.1.3). Prefer leaving empty so the live probe wins when available. |
 
 The compose files pass every connection setting and secret only to `app` and
@@ -150,7 +150,7 @@ across container recreations. The id is not a secret; the bridge token is.
 
 ### Compatibility and server version warning
 
-This bridge is verified against **talktome v1.6.8** (`TALKTOME_TESTED_VERSION`)
+This bridge is verified against **talktome v1.6.9** (`TALKTOME_TESTED_VERSION`)
 and uses the Bridge API the way the official Bridge client does:
 
 - `POST /api/v1/bridge/announce` with the device inventory, again whenever the

@@ -57,7 +57,7 @@ Talktome Admin.
 
 ## Requirements
 
-- Talktome **v1.6** or newer (tested with v1.6.8), reachable over HTTPS.
+- Talktome **v1.6** or newer (tested with v1.6.9), reachable over HTTPS.
 - A Talktome API (Companion) key for the bridge.
 - One Talktome user or feed per SIP channel you want to use:
   - one user for a mono call,
