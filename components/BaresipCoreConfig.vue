@@ -186,17 +186,27 @@ function controlClass(key: BaresipConfigKey): string {
   ].join(' ');
 }
 
+/**
+ * The draft value as the config file holds it. Vue's v-model turns the value
+ * of an <input type="number"> into a number, while the file, the validator and
+ * the API all work with strings.
+ */
+function draftValue(key: BaresipConfigKey): string {
+  const value = draft[key];
+  return value === undefined || value === null ? '' : String(value);
+}
+
 const dirtyKeys = computed(() =>
   BARESIP_CONFIG_KEYS.filter((key) => {
     const entry = entryOf(key);
-    return entry.present && draft[key] !== entry.value;
+    return entry.present && draftValue(key) !== entry.value;
   }),
 );
 
 const fieldErrors = computed(() => {
   const errors = {} as Partial<Record<BaresipConfigKey, string>>;
   for (const key of dirtyKeys.value) {
-    const problem = validateBaresipConfigValue(key, draft[key] ?? '');
+    const problem = validateBaresipConfigValue(key, draftValue(key));
     if (problem) errors[key] = problem;
   }
   return errors;
@@ -243,7 +253,7 @@ async function save() {
   notice.value = '';
   try {
     const payload: Partial<Record<BaresipConfigKey, string>> = {};
-    for (const key of dirtyKeys.value) payload[key] = draft[key];
+    for (const key of dirtyKeys.value) payload[key] = draftValue(key);
 
     const response = await $fetch<ConfigResponse>('/api/config/core', { method: 'PUT', body: payload });
     applyState(response);

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   compareTalktomeVersions,
@@ -11,8 +12,10 @@ import {
 } from '~/server/services/talktome/version';
 
 describe('talktome version helpers', () => {
-  it('defaults the tested version to the current verified release', () => {
-    expect(DEFAULT_TALKTOME_TESTED_VERSION).toBe('1.1.3');
+  it('defaults the tested version to the release in TALKTOME_TESTED_VERSION', () => {
+    // The file feeds the release images; the code default covers other builds.
+    const file = readFileSync(new URL('../TALKTOME_TESTED_VERSION', import.meta.url), 'utf8').trim();
+    expect(DEFAULT_TALKTOME_TESTED_VERSION).toBe(file);
   });
 
   it('normalizes package and git-describe labels', () => {
@@ -60,9 +63,9 @@ describe('talktome version helpers', () => {
       resolveTalktomeTestedVersion('dev', (value, fallback) => {
         invalid.push(`${value}->${fallback}`);
       }),
-    ).toBe('1.1.3');
-    expect(invalid).toEqual(['dev->1.1.3']);
+    ).toBe(DEFAULT_TALKTOME_TESTED_VERSION);
+    expect(invalid).toEqual([`dev->${DEFAULT_TALKTOME_TESTED_VERSION}`]);
     expect(resolveTalktomeTestedVersion('1.2.0')).toBe('1.2.0');
-    expect(resolveTalktomeTestedVersion(undefined)).toBe('1.1.3');
+    expect(resolveTalktomeTestedVersion(undefined)).toBe(DEFAULT_TALKTOME_TESTED_VERSION);
   });
 });
