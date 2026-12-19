@@ -47,6 +47,7 @@ describe('talktome bridge configuration (version 2)', () => {
           label: 'studio',
           mixLocalCallers: true,
           bitrateBps: 64_000,
+          prerollMs: 200,
           gpio: { inputs: [], outputs: [] },
           previousAudioSource: '',
           previousAudioPlayer: '',
@@ -119,6 +120,7 @@ describe('talktome bridge configuration (version 2)', () => {
           key: 'bad key',
           label: '',
           bitrateBps: '64000',
+          prerollMs: 30,
           enabled: 'true',
           token: 'secret',
           gpio: {
@@ -143,6 +145,7 @@ describe('talktome bridge configuration (version 2)', () => {
       'accounts.sip:c@example.com.enabled must be a boolean',
       expect.stringContaining('accounts.sip:c@example.com.key must be'),
       'accounts.sip:c@example.com.bitrateBps must be an integer from 6000 to 510000',
+      'accounts.sip:c@example.com.prerollMs must be 0 to 500 ms in steps of 20',
       'accounts.sip:c@example.com.gpio.inputs[1].gpi 1 is already mapped',
       'accounts.sip:c@example.com.gpio.inputs[2].gpi must be an integer from 1 to 6',
       'accounts.sip:c@example.com.gpio.inputs[3].port must be a user port; feeds have no talk trigger',
@@ -194,6 +197,7 @@ describe('talktome bridge configuration (version 2)', () => {
       label: 'studio',
       mixLocalCallers: false,
       bitrateBps: 96_000,
+      prerollMs: 200,
       gpio: {
         inputs: [{
           gpi: 4,

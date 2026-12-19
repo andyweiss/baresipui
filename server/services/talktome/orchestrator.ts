@@ -152,6 +152,8 @@ interface PortRuntime {
   vadThreshold?: number | null;
   /** The module reports trigger crossings itself (MS_TX_VAD). */
   moduleVad: boolean;
+  /** Transmit pre-roll the module runs with, in ms. */
+  prerollMs?: number;
   inputLevelDb?: number;
   lifecycleEvents: Array<{ event: string; detail?: string }>;
   lastError?: string;
@@ -182,6 +184,8 @@ const DEFAULT_STATUS_INTERVAL_MS = 3_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 const DEFAULT_VAD_HOLD_MS = 300;
 const TAP_TO_LOCK_MS = 400;
+/** Talk stays open this much longer than the pre-roll after the level drops. */
+const PREROLL_HOLD_MARGIN_MS = 150;
 /** Lanes per module context (MS_MAX_LANES in mediasoup_bridge.h). */
 const MAX_PORTS_PER_ACCOUNT = 8;
 const INITIAL_RETRY_MS = 2_000;
@@ -342,12 +346,12 @@ export class TalktomeBridgeOrchestrator {
         return;
       }
       if (!port.talk.has('vad') || port.vadTimer) return;
-      if (this.vadHoldMs === 0) {
+      if (this.holdMs(port) === 0) {
         port.talk.delete('vad');
         await this.applyDesiredPttSafely(port);
         return;
       }
-      const dueAt = observedAt + this.vadHoldMs;
+      const dueAt = observedAt + this.holdMs(port);
       const generation = port.generation;
       port.vadTimer = setTimeout(() => {
         port.vadTimer = undefined;
@@ -387,9 +391,19 @@ export class TalktomeBridgeOrchestrator {
           if (port.generation !== generation || !port.talk.delete('vad')) return;
           await this.applyDesiredPttSafely(port);
         });
-      }, this.vadHoldMs);
+      }, this.holdMs(port));
       port.vadTimer.unref?.();
     });
+  }
+
+  /**
+   * Release delay of the audio-level trigger. With a pre-roll the audio
+   * reaches talktome that much later, so talk stays open at least as long
+   * plus a margin: the end of the sentence is not cut off.
+   */
+  private holdMs(port: PortRuntime): number {
+    const preroll = port.prerollMs ?? 0;
+    return preroll ? Math.max(this.vadHoldMs, preroll + PREROLL_HOLD_MARGIN_MS) : this.vadHoldMs;
   }
 
   /** Per-stream receive activity of one lane (module MS_RX_LEVEL). */
@@ -950,6 +964,7 @@ export class TalktomeBridgeOrchestrator {
     port.laneOpen = false;
     port.vadThreshold = undefined;
     port.moduleVad = false;
+    port.prerollMs = undefined;
     port.sessionId = undefined;
     port.producerId = undefined;
     port.consumers.clear();
@@ -1329,6 +1344,7 @@ export class TalktomeBridgeOrchestrator {
     const wanted = threshold !== null && Number.isFinite(threshold)
       ? Math.max(-96, Math.min(0, threshold))
       : null;
+    await this.applyPreroll(port, wanted !== null);
     if (port.vadThreshold === wanted) return;
     try {
       await this.options.module.setVad(port.account.key, port.portId, wanted);
@@ -1338,6 +1354,25 @@ export class TalktomeBridgeOrchestrator {
       // An older module without ms_lane_vad: fall back to 200 ms telemetry.
       port.vadThreshold = wanted;
       port.moduleVad = false;
+      this.reportError(error, port.account.accountUri);
+    }
+  }
+
+  /**
+   * Audio-level ports send their audio late by the account's pre-roll, so
+   * the first syllable is still buffered when the trigger has opened talk.
+   * Other modes open talk before anyone speaks and need no delay.
+   */
+  private async applyPreroll(port: PortRuntime, audioLevel: boolean): Promise<void> {
+    const mapping = this.options.accounts.getAccount(port.account.accountUri);
+    const wanted = audioLevel ? mapping?.prerollMs ?? 0 : 0;
+    if ((port.prerollMs ?? 0) === wanted && port.prerollMs !== undefined) return;
+    try {
+      await this.options.module.setPreroll(port.account.key, port.portId, wanted);
+      port.prerollMs = wanted;
+    } catch (error) {
+      // An older module without ms_lane_preroll keeps sending undelayed.
+      port.prerollMs = 0;
       this.reportError(error, port.account.accountUri);
     }
   }
@@ -1683,11 +1718,15 @@ export class TalktomeBridgeOrchestrator {
     const key = port.account.key;
     try {
       await this.options.module.setTransmitMuted(key, port.portId, false);
-      const producerState = await this.options.api.resumeProducer(port.sessionId, port.producerId);
+      // Both are needed before audio reaches anyone; sent together they
+      // cost one round trip to talktome instead of two.
+      const [producerState, talkState] = await Promise.all([
+        this.options.api.resumeProducer(port.sessionId, port.producerId),
+        this.options.api.setTalkState(port.sessionId, { talking: true, targets, lockActive }),
+      ]);
       if (!producerState.ok || producerState.paused) {
         throw new Error('Talktome server did not confirm producer resume');
       }
-      const talkState = await this.options.api.setTalkState(port.sessionId, { talking: true, targets, lockActive });
       if (!talkState.ok || !talkState.talking) {
         throw new Error('Talktome server did not confirm talk-state true');
       }

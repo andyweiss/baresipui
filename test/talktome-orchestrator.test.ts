@@ -619,4 +619,44 @@ describe('TalktomeBridgeOrchestrator (port-based)', () => {
     expect(harness.api.sendCommandResult).toHaveBeenCalledWith('session-user-41', expect.objectContaining({ commandId: 'p3', ok: false }));
     expect(harness.api.sendCommandResult).toHaveBeenCalledWith('session-user-41', expect.objectContaining({ commandId: 'p4', ok: false }));
   });
+
+  it('delays audio-level ports by the account pre-roll and keeps talk open past it', async () => {
+    const { harness, orchestrator } = setup(
+      [
+        makeUserPort({ userId: 41, mode: 'audio-level', thresholdDb: -40 }),
+        makeUserPort({ userId: 42, channel: [2, 2], mode: 'external', targets: [] }),
+      ],
+      makeMapping({ prerollMs: 200 }),
+    );
+    await orchestrator.initialize();
+    await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+    expect(harness.module.setPreroll).toHaveBeenCalledWith(ACCOUNT_KEY, 'user-41', 200);
+    expect(harness.module.setPreroll).toHaveBeenCalledWith(ACCOUNT_KEY, 'user-42', 0);
+
+    await orchestrator.updateVad(ACCOUNT_KEY, 'user-41', true);
+    await orchestrator.updateVad(ACCOUNT_KEY, 'user-41', false);
+    // The delayed tail is still on its way: talk stays open beyond the pre-roll.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(orchestrator.getStatus(ACCOUNT_URI)!.ports.find((port) => port.portId === 'user-41')!.pttLive).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await settleAsync();
+    expect(orchestrator.getStatus(ACCOUNT_URI)!.ports.find((port) => port.portId === 'user-41')!.pttLive).toBe(false);
+  });
+
+  it('opens talk with producer resume and talk-state sent together', async () => {
+    const { harness, orchestrator } = setup([makeUserPort({ userId: 41, mode: 'audio-level' })]);
+    let release!: () => void;
+    harness.api.resumeProducer.mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve({ ok: true, paused: false });
+    }));
+    await orchestrator.initialize();
+    await orchestrator.callEstablished(ACCOUNT_URI, 'call-1');
+    const opening = orchestrator.updateVad(ACCOUNT_KEY, 'user-41', true);
+    await settleAsync();
+    // talk-state went out while the resume is still pending.
+    expect(harness.api.setTalkState).toHaveBeenCalledWith('session-user-41', expect.objectContaining({ talking: true }));
+    release();
+    await opening;
+    expect(orchestrator.getStatus(ACCOUNT_URI)!.ports[0].pttLive).toBe(true);
+  });
 });

@@ -55,6 +55,8 @@ export interface TalktomeModuleController {
   setTestTone(key: string, lane: string, hz: number): Promise<void>;
   /** Audio-level trigger checked in the module every 20 ms; null turns it off. */
   setVad(key: string, lane: string, thresholdDb: number | null): Promise<void>;
+  /** Delays the lane's transmit audio by 0–500 ms (20 ms steps). */
+  setPreroll(key: string, lane: string, ms: number): Promise<void>;
   reserveSource(key: string, lane: string, sourceId: string): Promise<ReservedModuleSource>;
   addSource(key: string, endpoint: ModuleSourceEndpoint): Promise<void>;
   removeSource(key: string, sourceId: string): Promise<void>;
@@ -163,6 +165,13 @@ export class CtrlTcpTalktomeModuleController implements TalktomeModuleController
       laneId(lane),
       thresholdDb === null ? 'off' : thresholdDb.toFixed(1),
     ]);
+  }
+
+  async setPreroll(key: string, lane: string, ms: number): Promise<void> {
+    if (!Number.isSafeInteger(ms) || ms < 0 || ms > 500) {
+      throw new Error('Pre-roll must be 0 to 500 ms');
+    }
+    await this.command('ms_lane_preroll', [contextKey(key), laneId(lane), String(ms)]);
   }
 
   async reserveSource(

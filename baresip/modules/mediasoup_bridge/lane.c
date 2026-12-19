@@ -50,6 +50,7 @@ static void lane_destructor(void *arg)
 	list_unlink(&lane->le);
 	lane->tx_rtp = mem_deref(lane->tx_rtp);
 	lane->tx_mbuf = mem_deref(lane->tx_mbuf);
+	lane->preroll_buf = mem_deref(lane->preroll_buf);
 	if (lane->encoder) {
 		opus_encoder_destroy(lane->encoder);
 		lane->encoder = NULL;
@@ -165,6 +166,9 @@ int ms_lane_open(struct ms_context *ctx, const char *lane_id,
 
 		old_encoder = lane->encoder;
 		lane->encoder = encoder;
+		if (lane->enc_channels != channels && lane->preroll_buf)
+			memset(lane->preroll_buf, 0, lane->preroll_frames *
+			       MS_FRAME_SAMPC * sizeof(*lane->preroll_buf));
 		lane->enc_channels = channels;
 		lane->bitrate_bps = bitrate_bps;
 		lane->in_left = in_left;
@@ -357,6 +361,19 @@ static void lane_process_locked(struct ms_context *ctx, struct ms_lane *lane,
 	lane->tx_last_frame_ms = now;
 	if (lane->tx_level_dbfs > lane->vad_level_dbfs)
 		lane->vad_level_dbfs = lane->tx_level_dbfs;
+
+	if (lane->preroll_frames && lane->preroll_buf) {
+		int16_t *slot = &lane->preroll_buf[lane->preroll_head *
+						   MS_FRAME_SAMPC];
+		int16_t delayed[MS_FRAME_SAMPC];
+
+		/* Swap: the oldest frame goes out, the current one waits. */
+		memcpy(delayed, slot, sampc * sizeof(*slot));
+		memcpy(slot, pcm, sampc * sizeof(*slot));
+		memcpy(pcm, delayed, sampc * sizeof(*pcm));
+		lane->preroll_head = (lane->preroll_head + 1) %
+				     lane->preroll_frames;
+	}
 
 	if (!lane->tx_ready || !lane->tx_rtp)
 		return;
@@ -651,6 +668,50 @@ int ms_lane_set_vad(struct ms_context *ctx, const char *lane_id, bool enable,
 	lane->vad_level_dbfs = MS_DBFS_FLOOR;
 	mtx_unlock(ctx->mutex);
 
+	mem_deref(lane);
+	return 0;
+}
+
+
+/* Pre-roll in ms, rounded down to whole 20 ms frames; 0 turns it off. */
+int ms_lane_set_preroll(struct ms_context *ctx, const char *lane_id,
+			uint32_t ms, bool *changed)
+{
+	const size_t frames = ms / MS_PTIME;
+	struct ms_lane *lane;
+	int16_t *buf = NULL;
+	int16_t *old = NULL;
+	int err;
+
+	if (!ctx || frames > MS_PREROLL_MAX_FRAMES)
+		return EINVAL;
+
+	if (frames) {
+		buf = mem_zalloc(frames * MS_FRAME_SAMPC * sizeof(*buf), NULL);
+		if (!buf)
+			return ENOMEM;
+	}
+
+	lane = lane_get(ctx, lane_id, &err);
+	if (!lane) {
+		mem_deref(buf);
+		return err;
+	}
+
+	mtx_lock(ctx->mutex);
+	if (changed)
+		*changed = lane->preroll_frames != frames;
+	if (lane->preroll_frames != frames) {
+		old = lane->preroll_buf;
+		lane->preroll_buf = buf;
+		buf = NULL;
+		lane->preroll_frames = frames;
+		lane->preroll_head = 0;
+	}
+	mtx_unlock(ctx->mutex);
+
+	mem_deref(old);
+	mem_deref(buf);
 	mem_deref(lane);
 	return 0;
 }

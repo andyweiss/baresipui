@@ -88,6 +88,7 @@ export class TalktomeBridgeRuntime {
   private readonly serverVersionOverride?: string;
   private orchestrator?: TalktomeBridgeOrchestrator;
   private client?: TalktomeBridgeHttpClient;
+  private module?: CtrlTcpTalktomeModuleController;
   private lifecycle: Promise<void> = Promise.resolve();
   private unregisterEventObserver?: () => void;
   private unregisterConnectionListener?: () => void;
@@ -212,6 +213,18 @@ export class TalktomeBridgeRuntime {
    * The ports talktome assigned to this bridge, resolved to the SIP account
    * whose device each uses, for the read-only overview in baresipui.
    */
+  /**
+   * The module's statistics of one exposed account (lanes, transmit and
+   * receive counters, levels), for diagnostics. Uses the app's ctrl_tcp
+   * connection: baresip accepts only one client.
+   */
+  async getModuleStats(key: string): Promise<JsonObject> {
+    if (!this.module || !this.options.connection.isConnected()) {
+      throw new Error('baresip is not connected');
+    }
+    return this.module.getStats(key);
+  }
+
   getPublicServerConfig(): TalktomeBridgePublicServerConfig | undefined {
     const config = this.orchestrator?.getConfig();
     if (!config) return undefined;
@@ -252,7 +265,7 @@ export class TalktomeBridgeRuntime {
         // update its own endpoint configuration.
         adoptAnnouncedBridgeToken: true,
       });
-      const module = new CtrlTcpTalktomeModuleController({
+      const module = this.module = new CtrlTcpTalktomeModuleController({
         execute: (command, params) =>
           this.options.connection.executeCommand(command, params, {
             timeoutMs: this.commandTimeoutMs,

@@ -680,6 +680,7 @@ static int print_source_stat(struct re_printf *pf,
 		"\"localRecvPort\":%u,\"remoteIp\":\"%s\","
 		"\"remotePort\":%u,\"payloadType\":%u,\"ssrc\":%u,"
 		"\"latchedSsrc\":%u,\"rxPackets\":%llu,\"rxBytes\":%llu,"
+		"\"activeFrames\":%llu,"
 		"\"rxInvalid\":%llu,\"rxLost\":%llu,\"plcFrames\":%llu,"
 		"\"decodeErrors\":%llu,\"jbufDepth\":%u,"
 		"\"jbufDelayMs\":%u,\"levelDbfs\":%.1f,\"gainPermille\":%u}",
@@ -690,12 +691,54 @@ static int print_source_stat(struct re_printf *pf,
 		src->active ? src->pt : 0, src->expected_ssrc,
 		src->latched_ssrc, (unsigned long long)src->rx_packets,
 		(unsigned long long)src->rx_bytes,
+		(unsigned long long)src->rx_active_frames,
 		(unsigned long long)src->rx_invalid,
 		(unsigned long long)src->rx_lost,
 		(unsigned long long)src->plc_frames,
 		(unsigned long long)src->decode_errors,
 		jstat.c_packets, jstat.c_delay, src->level_dbfs,
 		(unsigned)src->gain_permille);
+}
+
+
+/* ms_lane_preroll <key> <lane> <ms 0..500> */
+static int cmd_lane_preroll(struct re_printf *pf, void *arg)
+{
+	struct command_params params;
+	struct ms_context *ctx = NULL;
+	uint32_t ms;
+	bool changed = false;
+	int err;
+
+	err = parse_params(&params, arg, 3, 3);
+	if (err)
+		return command_error(pf, "", "invalid-parameters", err);
+
+	err = parse_u32(params.argv[2], &ms);
+	if (err || ms > MS_PREROLL_MAX_FRAMES * MS_PTIME)
+		return command_error(pf, params.argv[0], "invalid-preroll",
+				     EINVAL);
+
+	err = command_context(&ctx, pf, params.argv[0]);
+	if (err)
+		return err;
+
+	err = ms_lane_set_preroll(ctx, params.argv[1], ms, &changed);
+	if (err) {
+		mem_deref(ctx);
+		return command_error(pf, params.argv[0],
+				     lane_error_reason(err, "preroll-failed"),
+				     err);
+	}
+
+	err = re_hprintf(pf,
+			 "{\"key\":\"%s\",\"lane\":\"%s\","
+			 "\"prerollMs\":%u,\"changed\":%s}",
+			 ctx->key, params.argv[1],
+			 (unsigned)(ms / MS_PTIME * MS_PTIME),
+			 changed ? "true" : "false");
+	mem_deref(ctx);
+	return err;
 }
 
 
@@ -758,6 +801,7 @@ static int print_lane_stat(struct re_printf *pf, const struct ms_lane *lane)
 		pf,
 		"{\"lane\":\"%s\",\"input\":[%u,%u],\"output\":[%u,%u],"
 		"\"channels\":%d,\"bitrateBps\":%d,\"toneHz\":%u,"
+		"\"prerollMs\":%u,"
 		"\"tx\":{\"configured\":%s,\"muted\":%s,"
 		"\"localPort\":%u,\"remoteIp\":\"%s\",\"remotePort\":%u,"
 		"\"payloadType\":%u,\"ssrc\":%u,\"packets\":%llu,"
@@ -765,7 +809,8 @@ static int print_lane_stat(struct re_printf *pf, const struct ms_lane *lane)
 		"\"peakDbfs\":%.1f,\"gainPermille\":%u}}",
 		lane->id, lane->in_left, lane->in_right, lane->out_left,
 		lane->out_right, lane->enc_channels, lane->bitrate_bps,
-		lane->tone_hz, lane->tx_ready ? "true" : "false",
+		lane->tone_hz, (unsigned)(lane->preroll_frames * MS_PTIME),
+		lane->tx_ready ? "true" : "false",
 		lane->tx_muted ? "true" : "false", lane->tx_local_port,
 		remote, lane->tx_ready ? sa_port(&lane->tx_remote) : 0,
 		lane->tx_ready ? lane->tx_pt : 0, lane->tx_ssrc,
@@ -862,6 +907,8 @@ static const struct cmd commandv[] = {
 	 cmd_lane_tone},
 	{"ms_lane_vad", 0, CMD_PRM, "Set a lane's audio-level trigger",
 	 cmd_lane_vad},
+	{"ms_lane_preroll", 0, CMD_PRM, "Set a lane's transmit pre-roll",
+	 cmd_lane_preroll},
 	{"ms_src_reserve", 0, CMD_PRM, "Reserve a lane RTP receive port",
 	 cmd_src_reserve},
 	{"ms_bridge_addsrc", 0, CMD_PRM, "Activate a mediasoup RTP source",

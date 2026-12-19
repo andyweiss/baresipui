@@ -462,7 +462,12 @@ it talks to:
   threshold; it releases 300 ms after the level drops. The module checks the
   threshold every 20 ms (`ms_lane_vad`, event `MS_TX_VAD`) so talk opens
   right as speech starts; with an older module the bridge falls back to the
-  200 ms level telemetry.
+  200 ms level telemetry. Producer resume and talk-state are sent together.
+  The account's **pre-roll** (`prerollMs`, default 200, 0–500 in 20 ms
+  steps) delays the lane's transmit audio (`ms_lane_preroll`) while the
+  trigger sees the live signal, so the speech that happened while talktome
+  opened the talk is still sent; the release then waits at least the
+  pre-roll plus 150 ms. Only Audio level lanes get a pre-roll.
 - **External API / Companion**: talktome's `api-talk-command` and the remote
   panel press, release and lock towards the target they name, or Reply. A
   Companion release that talktome marks `tapToLock` (the user's *Tap to lock*
@@ -527,6 +532,7 @@ ms_bridge_tx_mute <key> <lane> on|off
 ms_lane_gain <key> <lane> <permille 0..100000>
 ms_lane_tone <key> <lane> 0|400|1000
 ms_lane_vad <key> <lane> <thresholdDb>|off       # 20 ms audio-level trigger
+ms_lane_preroll <key> <lane> <ms 0..500>          # transmit delay (pre-roll)
 ms_src_reserve <key> <lane> <sourceId>          # sourceId = <lane>/<producerId>
 ms_bridge_addsrc <key> <sourceId> <ip> <port> <pt> [ssrc]
 ms_src_gain <key> <sourceId> <permille>
@@ -672,8 +678,11 @@ Before carrying production traffic:
 
 The module command `ms_bridge_stat <key>` reports `mixMode`,
 `mixLocalCallers`, the lanes with their channels, transmit counters and
-levels, receive sources with their lane, levels, jitter-buffer information,
-and receive-port usage. `ports.inUse` and
+levels, the pre-roll, receive sources with their lane, levels,
+`activeFrames` (decoded frames above -60 dBFS: audio actually heard),
+jitter-buffer information, and receive-port usage. While an account has a
+call, the app returns the same statistics at
+`GET /api/talktome-bridge/stats?account=<sip uri>`. `ports.inUse` and
 `ports.capacity` cover remote receive sockets only; `ports.txConsumesPool` is
 `false`. Use the app's existing correlated ctrl_tcp command path or bridge
 diagnostics rather than opening ctrl_tcp to an untrusted network.

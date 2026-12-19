@@ -27,6 +27,7 @@ describe('CtrlTcpTalktomeModuleController', () => {
     await controller.setTestTone('studio', 'user-41', 1000);
     await controller.setVad('studio', 'user-41', -45);
     await controller.setVad('studio', 'user-41', null);
+    await controller.setPreroll('studio', 'user-41', 200);
     await expect(controller.reserveSource('studio', 'user-41', 'user-41/producer-1')).resolves.toEqual({
       localRecvPort: 51_000,
     });
@@ -51,6 +52,7 @@ describe('CtrlTcpTalktomeModuleController', () => {
       ['ms_lane_tone', 'studio user-41 1000'],
       ['ms_lane_vad', 'studio user-41 -45.0'],
       ['ms_lane_vad', 'studio user-41 off'],
+      ['ms_lane_preroll', 'studio user-41 200'],
       ['ms_src_reserve', 'studio user-41 user-41/producer-1'],
       ['ms_bridge_addsrc', 'studio user-41/producer-1 127.0.0.1 50004 111 123456'],
       ['ms_src_gain', 'studio user-41/producer-1 500'],

@@ -269,12 +269,15 @@ function validateJournalMapping(
   const legacy = ['endpointKind', 'talktomeUserId', 'talktomeFeedId', 'target', 'ptt', 'tally']
     .some((key) => Object.prototype.hasOwnProperty.call(value, key));
   if (!legacy) {
-    requireExactKeys(
-      value,
-      ['enabled', 'key', 'label', 'mixLocalCallers', 'bitrateBps', 'gpio',
-        'previousAudioSource', 'previousAudioPlayer'],
-      label,
-    );
+    const required = ['enabled', 'key', 'label', 'mixLocalCallers', 'bitrateBps', 'gpio',
+      'previousAudioSource', 'previousAudioPlayer'];
+    // Fields added later are optional, so journals of earlier builds still load.
+    const optional = ['prerollMs'];
+    const missing = required.filter((key) => !Object.prototype.hasOwnProperty.call(value, key));
+    const unknown = Object.keys(value).filter((key) => !required.includes(key) && !optional.includes(key));
+    if (missing.length || unknown.length) {
+      throw new Error(`${label} has unexpected fields: ${[...missing.map((key) => `missing ${key}`), ...unknown].join(', ')}`);
+    }
   }
   return validateTalktomeBridgeConfig({
     ...(legacy ? {} : { version: 2 }),

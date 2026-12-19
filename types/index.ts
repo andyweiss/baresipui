@@ -88,6 +88,11 @@ export interface TalktomeAccountMapping {
   mixLocalCallers: boolean;
   /** Opus bitrate per channel toward talktome. */
   bitrateBps: number;
+  /**
+   * Audio-level ports send their audio this much later (ms), so talk opened
+   * by the trigger still carries the first syllable.
+   */
+  prerollMs: number;
   gpio: TalktomeGpioConfig;
   previousAudioSource: string;
   previousAudioPlayer: string;
@@ -104,6 +109,7 @@ export interface TalktomeAccountMappingInput {
   label?: string;
   mixLocalCallers?: boolean;
   bitrateBps?: number;
+  prerollMs?: number;
   gpio?: Partial<TalktomeGpioConfig>;
   previousAudioSource?: string;
   previousAudioPlayer?: string;
