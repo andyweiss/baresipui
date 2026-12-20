@@ -29,7 +29,7 @@ export const TALKTOME_ACCOUNT_DEFAULTS = Object.freeze({
   enabled: false,
   mixLocalCallers: true,
   bitrateBps: 64_000,
-  prerollMs: 200,
+  prerollMs: 100,
   previousAudioSource: '',
   previousAudioPlayer: '',
 });

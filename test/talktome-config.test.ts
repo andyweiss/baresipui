@@ -47,7 +47,7 @@ describe('talktome bridge configuration (version 2)', () => {
           label: 'studio',
           mixLocalCallers: true,
           bitrateBps: 64_000,
-          prerollMs: 200,
+          prerollMs: 100,
           gpio: { inputs: [], outputs: [] },
           previousAudioSource: '',
           previousAudioPlayer: '',
@@ -197,7 +197,7 @@ describe('talktome bridge configuration (version 2)', () => {
       label: 'studio',
       mixLocalCallers: false,
       bitrateBps: 96_000,
-      prerollMs: 200,
+      prerollMs: 100,
       gpio: {
         inputs: [{
           gpi: 4,

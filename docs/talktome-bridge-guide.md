@@ -57,7 +57,7 @@ Talktome Admin.
 
 ## Requirements
 
-- Talktome **v1.6** or newer (tested with v1.6.9), reachable over HTTPS.
+- Talktome **v1.6** or newer (tested with v1.6.14), reachable over HTTPS.
 - A Talktome API (Companion) key for the bridge.
 - One Talktome user or feed per SIP channel you want to use:
   - one user for a mono call,
@@ -160,11 +160,14 @@ the live signal, while the audio goes out from a short buffer. When talk
 opens, the first syllable is still in the buffer and reaches the listeners.
 
 Set the buffer per SIP account under **Device and local mix → Audio-level
-pre-roll** (default 200 ms, off to 500 ms):
+pre-roll** (default 100 ms, off to 500 ms):
 
-- It has to be longer than the time Talktome needs to open the talk. On a
-  local network 100–200 ms is enough; over a WAN or the internet, raise it
-  if the first words are still clipped.
+- It has to cover the time Talktome needs to open the talk. Measured on a
+  local network: from the second talk of a call on, nothing is lost even
+  without pre-roll; the first talk of a call, when every listener sets up
+  its stream, loses up to about 100 ms without pre-roll and up to about
+  60 ms with 100 ms. 140–200 ms keeps the first talk complete too. Over a
+  WAN or the internet, raise it if the first words are still clipped.
 - It is also extra delay: listeners hear an Audio level port that much later
   for as long as it talks. Keep it as short as works.
 - Talk stays open at least the pre-roll plus 150 ms after the level drops,
