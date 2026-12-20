@@ -278,6 +278,8 @@ static void source_put_pcm(struct ms_source *src, size_t sampc)
 	/* The level is reported before the playout gain, like talktome's
 	 * incoming meters. */
 	src->level_dbfs = ms_level_dbfs(src->decode_buf, sampc);
+	if (src->level_dbfs > MS_ACTIVITY_DBFS)
+		++src->rx_active_frames;
 	ms_apply_gain(src->decode_buf, sampc, src->gain_permille);
 	source_route_channels(src, src->decode_buf, sampc);
 	(void)aumix_source_put(src->mix_source, src->decode_buf, sampc);

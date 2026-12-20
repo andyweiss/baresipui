@@ -28,6 +28,7 @@ export function makeMapping(
     label: 'Studio',
     mixLocalCallers: true,
     bitrateBps: 64_000,
+    prerollMs: 0,
     previousAudioSource: '',
     previousAudioPlayer: '',
     ...overrides,
@@ -260,6 +261,7 @@ export function makeBridgeHarness(
     setTransmitGain: vi.fn(async () => undefined),
     setTestTone: vi.fn(async () => undefined),
     setVad: vi.fn(async () => undefined),
+    setPreroll: vi.fn(async () => undefined),
     reserveSource: vi.fn(async (_key: string, _lane: string, sourceId: string) => {
       order.push(`reserve:${sourceId}`);
       return { localRecvPort: 51_000 };

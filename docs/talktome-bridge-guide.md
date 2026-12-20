@@ -57,7 +57,7 @@ Talktome Admin.
 
 ## Requirements
 
-- Talktome **v1.6** or newer (tested with v1.6.9), reachable over HTTPS.
+- Talktome **v1.6** or newer (tested with v1.6.14), reachable over HTTPS.
 - A Talktome API (Companion) key for the bridge.
 - One Talktome user or feed per SIP channel you want to use:
   - one user for a mono call,
@@ -149,6 +149,30 @@ port talk:
 
 The audio level is checked every 20 ms on the port's own channel, after the
 input gain set in Admin. Ch 1 and Ch 2 of one call trigger independently.
+
+### Pre-roll: keeping the first words
+
+When the level crosses the threshold, Talktome still has to open the talk:
+resume the port's producer, route it, and set up the stream at every
+listener. Whatever is said during that time would be lost. To keep it, ports
+in **Audio level** mode send their audio a little late: the trigger listens to
+the live signal, while the audio goes out from a short buffer. When talk
+opens, the first syllable is still in the buffer and reaches the listeners.
+
+Set the buffer per SIP account under **Device and local mix → Audio-level
+pre-roll** (default 100 ms, off to 500 ms):
+
+- It has to cover the time Talktome needs to open the talk. Measured on a
+  local network: from the second talk of a call on, nothing is lost even
+  without pre-roll; the first talk of a call, when every listener sets up
+  its stream, loses up to about 100 ms without pre-roll and up to about
+  60 ms with 100 ms. 140–200 ms keeps the first talk complete too. Over a
+  WAN or the internet, raise it if the first words are still clipped.
+- It is also extra delay: listeners hear an Audio level port that much later
+  for as long as it talks. Keep it as short as works.
+- Talk stays open at least the pre-roll plus 150 ms after the level drops,
+  so the end of a sentence is not cut either.
+- Always on and External ports need no pre-roll and get none.
 
 Companion and the Talktome remote panel can press, release and lock talk in
 every mode. If the user has *Tap to lock* enabled in Talktome, a short
@@ -260,6 +284,7 @@ Talktome Admin shows the same port as *Connected*, *Waiting for SIP call* or
 | GPIO rules, device name, local mix | baresipui | no | on Save |
 | Expose / stop exposing an account | baresipui | no | on Save, account must be idle |
 | Opus bitrate | baresipui | no | next call |
+| Audio-level pre-roll | baresipui | no | on Save |
 
 ## Upgrading from an earlier version
 
@@ -299,7 +324,9 @@ Talktome drops conferences the user is not a member of. See
 [Constraints](#gpio).
 
 **The first words are cut off in Audio level mode.**
-Lower the threshold in Talktome Admin, or raise the input gain of the port.
+Raise the [pre-roll](#pre-roll-keeping-the-first-words) of the account. If
+quiet first syllables do not trigger at all, lower the threshold in Talktome
+Admin or raise the input gain of the port.
 
 **Reply does nothing.**
 The status shows no *Reply →* yet: nobody has talked to the port since the app

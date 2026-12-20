@@ -156,6 +156,8 @@ describe('talktome mapping transaction journal recovery', () => {
     const { configPath, accountsPath, journalPath } = await makePaths();
     const mapping = makeMapping({
       label: 'studio',
+      // Migrated version 1 mappings get the default pre-roll.
+      prerollMs: 100,
       previousAudioSource: 'alsa,original-in',
       previousAudioPlayer: 'alsa,original-out',
       gpio: {

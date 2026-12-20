@@ -32,6 +32,8 @@ enum {
 	MS_TELEMETRY_MS      = 200,
 	/* Audio-level trigger check: one mixer frame. */
 	MS_VAD_MS            = 20,
+	/* Longest pre-roll: 25 frames of 20 ms. */
+	MS_PREROLL_MAX_FRAMES = 25,
 	MS_KEEPALIVE_MS      = 1000,
 	MS_ACTIVITY_HOLD_MS  = 400,
 	MS_PROBE_INTERVAL_MS = 15,
@@ -134,6 +136,8 @@ struct ms_source {
 	uint64_t last_rx_ms;
 	uint64_t last_probe_ms;
 	uint64_t rx_packets;
+	/* Decoded frames above the activity level: audio that was heard. */
+	uint64_t rx_active_frames;
 	uint64_t rx_bytes;
 	uint64_t rx_invalid;
 	uint64_t rx_lost;
@@ -192,6 +196,14 @@ struct ms_lane {
 	bool vad_active_sent;
 	double vad_threshold_dbfs;
 	double vad_level_dbfs;
+	/*
+	 * Pre-roll: the encoder gets each frame this many frames late, while
+	 * level and trigger see it at once, so talk opened by the trigger
+	 * still carries the first syllable.
+	 */
+	size_t preroll_frames;
+	size_t preroll_head;
+	int16_t *preroll_buf;
 	bool tx_active_sent;
 	bool rx_active_sent;
 	bool telemetry_initialized;
@@ -267,6 +279,8 @@ int ms_tx_set_gain(struct ms_context *ctx, const char *lane_id,
 		   uint32_t permille, bool *changed);
 int ms_tx_set_tone(struct ms_context *ctx, const char *lane_id,
 		   uint32_t hz, bool *changed);
+int ms_lane_set_preroll(struct ms_context *ctx, const char *lane_id,
+			uint32_t ms, bool *changed);
 int ms_lane_set_vad(struct ms_context *ctx, const char *lane_id, bool enable,
 		    double threshold_dbfs);
 void ms_apply_gain(int16_t *sampv, size_t sampc, uint32_t permille);

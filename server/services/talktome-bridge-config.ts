@@ -29,6 +29,7 @@ export const TALKTOME_ACCOUNT_DEFAULTS = Object.freeze({
   enabled: false,
   mixLocalCallers: true,
   bitrateBps: 64_000,
+  prerollMs: 100,
   previousAudioSource: '',
   previousAudioPlayer: '',
 });
@@ -37,6 +38,8 @@ const DEFAULT_CONFIG_PATH = '/config/talktome-bridge.json';
 const MAX_DEVICE_VALUE_LENGTH = 512;
 const MAX_CONTEXT_KEY_LENGTH = 48;
 const MAX_LABEL_LENGTH = 80;
+/** Longest module pre-roll: 25 frames of 20 ms. */
+const MAX_PREROLL_MS = 500;
 const PORT_ID = /^(user|feed)-[1-9][0-9]{0,9}$/;
 const CONTEXT_KEY = /^[A-Za-z0-9_.-]+$/;
 
@@ -472,7 +475,7 @@ function normalizeMapping(
   }
   rejectUnknownKeys(
     value,
-    ['enabled', 'key', 'label', 'mixLocalCallers', 'bitrateBps', 'gpio',
+    ['enabled', 'key', 'label', 'mixLocalCallers', 'bitrateBps', 'prerollMs', 'gpio',
       'previousAudioSource', 'previousAudioPlayer'],
     location,
     issues,
@@ -522,6 +525,17 @@ function buildMapping(
     issues.push(`${location}.bitrateBps must be an integer from 6000 to 510000`);
   }
 
+  const prerollMs = value.prerollMs ?? TALKTOME_ACCOUNT_DEFAULTS.prerollMs;
+  if (
+    typeof prerollMs !== 'number' ||
+    !Number.isSafeInteger(prerollMs) ||
+    prerollMs < 0 ||
+    prerollMs > MAX_PREROLL_MS ||
+    prerollMs % 20 !== 0
+  ) {
+    issues.push(`${location}.prerollMs must be 0 to ${MAX_PREROLL_MS} ms in steps of 20`);
+  }
+
   const gpio = normalizeGpio(value.gpio, `${location}.gpio`, issues);
 
   let previousAudioSource: string = TALKTOME_ACCOUNT_DEFAULTS.previousAudioSource;
@@ -546,6 +560,7 @@ function buildMapping(
     label,
     mixLocalCallers: mixLocalCallers as boolean,
     bitrateBps: bitrateBps as number,
+    prerollMs: prerollMs as number,
     gpio,
     previousAudioSource,
     previousAudioPlayer,

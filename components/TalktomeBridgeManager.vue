@@ -248,6 +248,15 @@
                   <option v-for="rate in [24000, 32000, 48000, 64000, 96000, 128000]" :key="rate" :value="rate">{{ rate / 1000 }} kbit/s</option>
                 </select>
               </label>
+              <label class="text-xs text-gray-400">Audio-level pre-roll
+                <select v-model.number="drafts[account.uri].prerollMs" class="rounded border border-gray-600 bg-gray-700 px-2 py-1.5 text-sm text-gray-100 focus:border-blue-500 focus:outline-none mt-1 w-full">
+                  <option v-for="ms in [0, 100, 150, 200, 250, 300, 400, 500]" :key="ms" :value="ms">{{ ms ? `${ms} ms` : 'Off' }}</option>
+                </select>
+                <span class="mt-1 block text-gray-500">
+                  Ports in Audio level mode send their audio this much later, so the first words are not cut off
+                  while TalkToMe opens the talk. Adds the same delay to what TalkToMe hears from them.
+                </span>
+              </label>
               <label class="mt-5 inline-flex items-center gap-2 text-sm text-gray-200">
                 <input v-model="drafts[account.uri].mixLocalCallers" type="checkbox" class="h-4 w-4 rounded border-gray-600 bg-gray-700">
                 Concurrent SIP callers hear each other
@@ -396,6 +405,7 @@ interface AccountDraft {
   key: string;
   mixLocalCallers: boolean;
   bitrateBps: number;
+  prerollMs: number;
   inputs: InputDraft[];
   outputs: OutputDraft[];
 }
@@ -600,6 +610,7 @@ function draftFrom(mapping: TalktomeAccountMapping): AccountDraft {
     key: mapping.key,
     mixLocalCallers: mapping.mixLocalCallers,
     bitrateBps: mapping.bitrateBps,
+    prerollMs: mapping.prerollMs,
     inputs: mapping.gpio.inputs.map(rule => ({
       gpi: rule.gpi,
       port: rule.port,
@@ -652,7 +663,7 @@ function payloadFrom(uri: string, enabled: boolean, useDraft = true): TalktomeAc
   const mapping = mappingFor(uri);
   if (!draft) {
     return mapping
-      ? { enabled, label: mapping.label, key: mapping.key, mixLocalCallers: mapping.mixLocalCallers, bitrateBps: mapping.bitrateBps, gpio: mapping.gpio }
+      ? { enabled, label: mapping.label, key: mapping.key, mixLocalCallers: mapping.mixLocalCallers, bitrateBps: mapping.bitrateBps, prerollMs: mapping.prerollMs, gpio: mapping.gpio }
       : { enabled };
   }
   return {
@@ -661,6 +672,7 @@ function payloadFrom(uri: string, enabled: boolean, useDraft = true): TalktomeAc
     key: draft.key,
     mixLocalCallers: draft.mixLocalCallers,
     bitrateBps: draft.bitrateBps,
+    prerollMs: draft.prerollMs,
     gpio: {
       inputs: draft.inputs.map(rule => ({
         gpi: rule.gpi,
